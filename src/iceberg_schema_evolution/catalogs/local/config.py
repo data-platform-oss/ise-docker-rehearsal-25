@@ -77,8 +77,8 @@ class SparkLine:
 SQLITE_JDBC_JAR = MavenJar(
     group="org.xerial",
     artifact="sqlite-jdbc",
-    version="3.42.0.0",
-    sha256="53174d76087bb73cc29db9c02766fb921fd7fc652f7952f3609e0018e3dd5ded",
+    version="3.55.0.0",
+    sha256="e3c658125a6faf6399baa84bb4418c739f4eab8266be9648c0c1a0df97ec2c0f",
 )
 
 # Every Spark line that the pinned Iceberg release marks "Maintained" (https://iceberg.apache.org/multi-engine-support/),
@@ -176,7 +176,10 @@ class LocalIcebergCatalogConfig:
         return p
 
     def get_pyiceberg_uri(self, run_id: str) -> str:
-        return f"sqlite:///{self.get_sqllite_db_path(run_id)}?journal_mode=WAL&busy_timeout=30000"
+        # SQLAlchemy's pysqlite dialect takes only sqlite3.connect() arguments here: `timeout` (seconds) is its
+        # busy timeout. Pragmas such as journal_mode are ignored (SQLAlchemy 2.1 warns); WAL is a property of the
+        # database file, which the Spark side (get_spark_uri) creates and sets first.
+        return f"sqlite:///{self.get_sqllite_db_path(run_id)}?timeout=30"
 
     def get_spark_uri(self, run_id: str) -> str:
         return f"jdbc:sqlite:{self.get_sqllite_db_path(run_id)}?journal_mode=WAL&busy_timeout=30000"
