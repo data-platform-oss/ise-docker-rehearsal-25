@@ -1,0 +1,292 @@
+# Iceberg Schema Evolution
+
+A declarative schema evolution tool for Apache Iceberg tables. This utility automates the synchronization of a target Iceberg catalog with a set of local schema definitions (SQL or YAML). It is designed for CI/CD pipelines to safely apply schema changes (DDLs) to production data lakes.
+
+## 🚀 Features
+
+* **Declarative Schema Management:** Define your desired state in local files (YAML or SQL).
+* **Dry-Run Capability:** Preview changes with a rich visual diff before applying them.
+* **Safety First:** Prevents destructive operations (like `DROP TABLE` or `DROP COLUMN`) unless explicitly allowed.
+* **Multi-Catalog Support:** Works with JDBC catalogs (Postgres, SQLite) backed by S3/MinIO.
+* **Local Spark Validation:** Uses a local PySpark session to parse and validate the syntax of all SQL/YAML definitions before applying any changes, ensuring errors are caught early.
+* **Transactional Execution:** Leverages the PyIceberg library to apply schema updates directly to the target catalog using native, ACID-compliant transactions.
+
+## 🛠️ Supported Operations
+
+The tool calculates the difference between your local definitions and the target catalog. Below is the support matrix for specific resources:
+
+### Database (Namespace) Operations
+
+| Feature | Create | Update | Drop | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **Database** | ✅ | — | ✅ | Drops require `--allow-drops` flag. |
+| **Properties** | ✅ | ✅ | ✅ | Can add, update, or remove DB properties (incl. `location`, `comment`). `owner` and `exists` are reserved: set by Spark / the catalog, never diffed, rejected in the schema files. |
+
+### Table Operations
+
+| Feature | Create | Update | Drop | Notes                                                                                         |
+| :--- | :---: | :---: | :---: |:----------------------------------------------------------------------------------------------|
+| **Table** | ✅ | — | ✅ | Drops require `--allow-drops` flag.                                                           |
+| **Columns** | ✅ | ✅ | ✅ | Supports add, drop (Requires `--allow-drops`), rename, type promotion, & nullability changes. |
+| **Partitioning**| ✅ | ✅ | — | Partition specs can be evolved (e.g., changing from `days` to `months`).                      |
+| **Properties** | ✅ | ✅ | ✅ | Table properties (e.g., `write.format.default`) can be managed. Engine defaults the local Spark run adds (`write.parquet.compression-codec`) are copied on create but diffed only when declared, so adopting an existing table never changes its codec. |
+| **Format version** | ✅ | ✅ | — | Diffed **only when declared** (`'format-version'` in `TBLPROPERTIES` / YAML `properties`). Upgrades require `--allow-format-upgrade`; downgrades fail. Max v2 (PyIceberg). |
+| **Sort Order** | ✅ | ❌ | — | **Create only.** Evolution of sort order is not yet supported.                                |
+| **Location** | ❌ | ❌ | — | Table-level `LOCATION` and the reserved `location`/`owner` properties are rejected at load time. Tables are created under their database's location: set `LOCATION` on the database instead. |
+
+## 🛡️ Safety & Data Protection
+
+This tool distinguishes between **cleaning up resources** and **destroying data**:
+
+1.  **Orphaned Resources (Tables/Databases):**
+    If a table exists in the Target Catalog but is removed from your local YAML, the tool treats it as an "Orphan."
+  * **Without `--allow-drops`:** The tool **Skips** the drop and logs a warning. The run is considered successful (Exit 0).
+  * **With `--allow-drops`:** The table is permanently deleted.
+
+2.  **Destructive Changes (Column Drops):**
+    If a column exists in the Target Table but is removed from your local YAML, the tool treats it as a **Schema Violation**.
+  * **Without `--allow-drops`:** The tool **Fails immediately** (Exit 1). It refuses to apply the new schema because doing so would **render the data in that column inaccessible** to current queries.
+  * **With `--allow-drops`:** The column is removed from the current schema.
+    * *Note:* In Iceberg, this is a metadata operation. The physical data remains in historical snapshots until they expire (Garbage Collection), but the column will appear missing or empty in the current version.
+
+3.  **Format Version Upgrades:**
+    If the schema files declare a higher `format-version` than the target table has, the plan shows an upgrade.
+  * **Without `--allow-format-upgrade`:** The tool **Fails** (Exit 1). An upgrade rewrites no data, but it cannot be undone, and engines that only support the old version can no longer read the table.
+  * **With `--allow-format-upgrade`:** The upgrade is committed in the **same transaction** as the table's other changes, applied first so they follow the new version's rules.
+  * A declared version **lower** than the target's always fails: Iceberg tables cannot be downgraded. A table whose files don't declare `format-version` is never upgraded.
+
+**Atomicity:** all changes to one table (schema, properties, partitioning, format version) are committed as one new metadata file with a compare-and-swap on the catalog pointer: all of them or none, and a concurrent commit makes the run fail instead of overwriting it. A run is **not** atomic across tables: if a later table fails, earlier tables keep their changes.
+
+## 📥 Installation
+
+The tool is published in two forms built from the **same wheel**:
+
+```bash
+# Python package (needs Java 17 on the machine; Temurin recommended)
+pip install iceberg-schema-evolution
+
+# Docker image: Python, Temurin 17 and the Spark jars inside; no network access needed at runtime
+docker pull ghcr.io/OWNER/REPO:X.Y.Z
+```
+
+On first use, the pip install downloads two pinned Spark jars from Maven Central (Iceberg runtime and
+SQLite JDBC). The Docker image already contains them. For offline setups and mirrors, see
+[Corporate & air-gapped networks](#-corporate--air-gapped-networks).
+
+## 💻 Development Setup
+
+### Prerequisites
+
+* **Python:** 3.11 (`.python-version`)
+* **Java:** 17. [SDKMAN!](https://sdkman.io) users: `sdk env install` uses the Temurin build pinned in `.sdkmanrc`.
+* **Docker:** required for E2E tests and for building the image.
+* **Package manager:** [uv](https://github.com/astral-sh/uv)
+
+### Environment Setup
+
+1.  **Clone the repository:**
+    ```bash
+    git clone <your-repo-url>
+    cd iceberg-schema-evolution
+    ```
+
+2.  **Install dependencies:**
+    ```bash
+    uv sync --all-groups   # app + test + dev tools
+    ```
+
+3.  **Verify installation:**
+    ```bash
+    uv run iceberg-schema-evolution --help
+    ```
+
+## 🧪 Running Tests
+
+This project uses `pytest` and `taskipy` to manage test suites. We distinguish between fast Unit/Integration tests and slow End-to-End (E2E) tests.
+
+### 1. Fast Tests (Unit & Integration)
+Runs all tests *except* those marked as E2E. These run in parallel (`-n2`) and enforce high code coverage (91%).
+
+```bash
+uv run task test
+```
+
+### 2. End-to-End Tests (E2E)
+Runs strictly the E2E scenarios. These spin up real Docker containers (Postgres, and Adobe S3Mock as the S3-compatible object store). They run **sequentially** (`-n0`) to prevent resource contention.
+
+```bash
+# Ensure Docker is running first!
+uv run task e2e
+```
+
+### 3. All Tests
+Run the entire suite.
+
+```bash
+uv run pytest
+```
+
+## ⚙️ Usage
+
+The tool operates in two modes: `dry-run` (default) and `apply`.
+
+### Basic Command Structure
+
+```bash
+iceberg-schema-evolution \
+  --schemas-dir <PATH> \
+  --target-catalog-name <NAME> \
+  --mode <dry-run|apply> \
+  [CATALOG_TYPE] [CATALOG_ARGS...]
+```
+
+### Examples
+
+#### 1. Dry Run (Preview Changes)
+Preview changes for a JDBC catalog backed by Postgres and MinIO:
+
+```bash
+iceberg-schema-evolution \
+  --schemas-dir ./my_schemas \
+  --target-catalog-name prod_catalog \
+  --mode dry-run \
+  jdbc \
+  --uri postgresql+psycopg2://localhost:5432/iceberg_db \
+  --warehouse s3://my-datalake/warehouse \
+  --db-user admin \
+  --db-password secret \
+  --s3-endpoint http://minio:9000 \
+  --s3-access-key minio \
+  --s3-secret-key minio123
+```
+
+#### 2. Apply Changes
+Execute the changes against the target.
+
+```bash
+iceberg-schema-evolution \
+  --schemas-dir ./my_schemas \
+  --mode apply \
+  ... (same args as above)
+```
+
+#### 3. Allow Drops
+By default, the tool **skips** dropping tables and columns found in the target but missing locally. To force removal:
+
+```bash
+iceberg-schema-evolution ... --mode apply --allow-drops jdbc ...
+```
+
+#### 4. Allow Format Upgrades
+To let a declared `'format-version'` upgrade existing tables (irreversible; see Safety above):
+
+```bash
+iceberg-schema-evolution ... --mode apply --allow-format-upgrade jdbc ...
+```
+
+In Docker: `-e ALLOW_FORMAT_UPGRADE=true`.
+
+### Docker
+
+The image builds the same command from environment variables (see `docker-entrypoint.sh` for the full list):
+
+```bash
+docker run --rm -t \
+  -v "$(pwd)/my_schemas:/schemas:ro" \
+  -e MODE=dry-run \
+  -e TARGET_CATALOG_NAME=prod_catalog \
+  -e JDBC_URI=postgresql+psycopg2://db.example.com:5432/iceberg_db \
+  -e WAREHOUSE=s3://my-datalake/warehouse \
+  -e S3_ENDPOINT=https://s3.example.com \
+  -e DB_USER=... -e DB_PASSWORD=... -e S3_ACCESS_KEY=... -e S3_SECRET_KEY=... \
+  ghcr.io/OWNER/REPO:X.Y.Z
+```
+
+Arguments that start with `-` go straight to the CLI (`docker run <image> --help`).
+
+## 📦 CI/CD Integration
+
+* **Deploying schemas from your own repository:** see
+  [`examples/github-actions/deploy-schemas.yaml`](examples/github-actions/deploy-schemas.yaml). A dry-run job
+  shows the plan, and an apply job runs behind a GitHub Environment approval gate.
+* **Other CI systems** (GitLab CI, Jenkins, Argo, K8S Jobs): run the Docker image with the environment
+  variables above. It needs no Java, Maven or PyPI access at runtime.
+
+## 🏢 Corporate & air-gapped networks
+
+Every external dependency can be redirected to a mirror or removed:
+
+| What | Default | Mirror / offline option |
+|---|---|---|
+| HTTP(S) proxy | none | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` are passed through to Spark's JVM automatically |
+| Spark jars (pip install) | Maven Central via Ivy, at first run | `--spark-conf spark.jars.repositories=https://nexus.example.com/maven`, or `--spark-conf spark.jars.ivySettings=/path/ivysettings.xml` |
+| Spark jars, fully offline | | `python -m iceberg_schema_evolution.jars fetch --dest ./jars [--repo URL]` on a connected host (or download `spark-jars-<tag>.tar.gz` from the GitHub Release), copy it over, then `export SCHEMA_EVOLUTION_JARS_DIR=./jars` |
+| Python packages | PyPI | the usual `PIP_INDEX_URL` / `UV_DEFAULT_INDEX` |
+| Docker image | `ghcr.io` | mirror it into your registry, or build your own (next section) |
+| Custom CA | system trust store | Python: `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`; JVM: import into the Java truststore |
+
+The jars are pinned by version and SHA-256 in
+[`catalogs/local/config.py`](src/iceberg_schema_evolution/catalogs/local/config.py). Both the fetch
+helper and `SCHEMA_EVOLUTION_JARS_DIR` check them against that list, and a missing jar fails fast with a clear error.
+
+### Building your own image
+
+```bash
+docker build -t schema-evolution:local .            # from source: needs PyPI + Maven Central
+```
+
+Mirrors are passed as BuildKit **secrets**, so URLs and credentials never land in a layer or in the image history.
+Base images can be pointed at your registry:
+
+```bash
+docker build \
+  --secret id=pypi_index_url,src=./pypi_index_url \
+  --secret id=maven_repo_url,src=./maven_repo_url \
+  --build-arg PYTHON_IMAGE=registry.example.com/python:3.11-slim-bookworm \
+  --build-arg JAVA_IMAGE=registry.example.com/eclipse-temurin:17-jre \
+  --build-arg UV_IMAGE=registry.example.com/astral-sh/uv:0.13.10 \
+  -t schema-evolution:local .
+```
+
+To use a published wheel or jars your security team has vetted instead of building them, pass them as named contexts:
+
+```bash
+pip download iceberg-schema-evolution==X.Y.Z --no-deps -d ./dist
+docker buildx build --build-context dist=./dist --build-context jars=./approved-jars -t schema-evolution:X.Y.Z .
+```
+
+The image runs as UID 1000. Arbitrary UIDs (OpenShift) are supported too. With `readOnlyRootFilesystem`, mount a
+writable `emptyDir` at `/tmp`.
+
+## 📁 Project Structure
+
+* `src/`: Application source code.
+* `testsrc/`: Test suite (mirrors source structure).
+* `pyproject.toml`: Build configuration, dependencies, pytest settings and task scripts.
+
+## 🤝 Contributing
+
+1.  Install `uv`.
+2.  Run `uv sync --all-groups` to ensure you have pytest, ruff, coverage tools and taskipy.
+3.  Ensure code is formatted: `uv run ruff check .`
+4.  Run tests: `uv run task test` and `uv run task e2e`.
+
+## 🚀 Releases
+
+Releases are automated with [python-semantic-release](https://python-semantic-release.readthedocs.io) and conventional
+commits on `main`:
+
+| Commit message contains | Bump |
+|---|---|
+| `feat:` | minor |
+| `fix:` | patch |
+| `BREAKING CHANGE` | major (minor while on 0.x) |
+| anything else | no release |
+
+[`release.yaml`](.github/workflows/release.yaml) builds the wheel once. It publishes that wheel to PyPI (Trusted Publishing,
+with no stored tokens) and bakes it into a multi-arch image on GHCR together with the SHA-256-verified Spark jars, and it
+attaches the jars bundle and `SHA256SUMS` to the GitHub Release.
+
+## 📄 License
+
+[Apache License 2.0](LICENSE)

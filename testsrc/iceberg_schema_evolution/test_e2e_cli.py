@@ -1,0 +1,393 @@
+import logging
+import os
+import subprocess
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from pyiceberg.catalog import load_catalog
+from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+
+from iceberg_schema_evolution.main import main
+
+TEST_BUCKET = "test-bucket"
+# MinIO images are no longer pullable from Docker Hub / quay.io; S3Mock is a free S3-compatible stand-in.
+S3_IMAGE = "adobe/s3mock:5.2.3"
+S3_PORT = 9090
+# S3Mock does not validate credentials; any non-empty values work.
+S3_ACCESS_KEY = "test-access-key"
+S3_SECRET_KEY = "test-secret-key"
+TARGET_CATALOG_NAME = "prod_catalog"
+
+logger = logging.getLogger(__name__)
+
+
+@pytest.fixture(scope="session")
+def docker_setup():
+    """
+    Global session setup to configure Docker compatibility.
+    Runs before any tests to ensure environment is correct.
+    """
+    # -------------------------------------------------------------------------
+    # 1. Disable Ryuk (The Cleanup Container)
+    # -------------------------------------------------------------------------
+    # Rancher Desktop/Colima often block the connection to Ryuk.
+    # Since we use 'with PostgresContainer(...)' context managers,
+    # cleanup is handled automatically by Python, making Ryuk optional.
+    os.environ["TESTCONTAINERS_RYUK_DISABLED"] = "true"
+    logger.info("🚫 Ryuk Disabled: Using context managers for container cleanup.")
+
+    # -------------------------------------------------------------------------
+    # 2. Auto-Detect Docker Socket (If missing)
+    # -------------------------------------------------------------------------
+    if "DOCKER_HOST" not in os.environ:
+        try:
+            logger.info("🐳 Auto-detecting Docker socket...")
+            # Ask Docker CLI where the socket is (works for Rancher, Colima, OrbStack, Docker Desktop)
+            result = subprocess.run(
+                ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            socket_path = result.stdout.strip()
+            if socket_path:
+                os.environ["DOCKER_HOST"] = socket_path
+                logger.info(f"✅ Auto-configured DOCKER_HOST={socket_path}")
+        except Exception as e:
+            logger.warning(f"⚠️  Could not detect Docker socket. Tests may fail if Docker is required. Error: {e}")
+
+    # -------------------------------------------------------------------------
+    # 3. Configure Socket Override (Compatibility Mode)
+    # -------------------------------------------------------------------------
+    # Even if Ryuk is disabled, other 'Docker-in-Docker' tools might need this.
+    # If the socket path points to a user directory (Rancher/Colima/OrbStack),
+    # we tell containers to map it to the standard internal path: /var/run/docker.sock
+
+    current_host = os.environ.get("DOCKER_HOST", "")
+
+    # Check for common non-standard socket paths
+    needs_override = any(x in current_host for x in [".rd/docker.sock", ".colima", ".orbstack"])
+
+    if needs_override and "TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE" not in os.environ:
+        os.environ["TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE"] = "/var/run/docker.sock"
+        logger.info("🔧 Applied Socket Override: Mapped host socket to /var/run/docker.sock inside containers")
+
+
+@pytest.fixture(scope="session")
+def e2e_postgres(docker_setup):
+    """
+    Spin up Postgres. Logic runs AFTER docker_setup finishes.
+    """
+    from testcontainers.postgres import PostgresContainer
+
+    with PostgresContainer("postgres:15-alpine") as postgres:
+        yield postgres
+
+
+@pytest.fixture(scope="session")
+def e2e_s3(docker_setup):
+    """
+    Spin up an S3-compatible object store (Adobe S3Mock) with TEST_BUCKET created.
+
+    S3Mock accepts any credentials and serves path-style requests on plain HTTP,
+    which matches the tool's PyIceberg S3 config (custom endpoint, path-style access).
+    """
+    from testcontainers.core.container import DockerContainer
+    from testcontainers.core.wait_strategies import HttpWaitStrategy
+
+    container = (
+        DockerContainer(S3_IMAGE)
+        .with_exposed_ports(S3_PORT)
+        .with_env("COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS", TEST_BUCKET)
+        .waiting_for(HttpWaitStrategy(S3_PORT, "/").for_status_code(200).with_startup_timeout(120))
+    )
+    with container as s3:
+        endpoint = f"http://{s3.get_container_host_ip()}:{s3.get_exposed_port(S3_PORT)}"
+        bucket_url = f"{endpoint}/{TEST_BUCKET}"
+        try:
+            urllib.request.urlopen(urllib.request.Request(bucket_url, method="HEAD"), timeout=10).close()
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            urllib.request.urlopen(urllib.request.Request(bucket_url, method="PUT"), timeout=10).close()
+            logger.info(f"Created '{TEST_BUCKET}' in S3Mock")
+        yield {"endpoint": endpoint, "access_key": S3_ACCESS_KEY, "secret_key": S3_SECRET_KEY}
+
+
+@pytest.fixture(scope="session")
+def e2e_infrastructure(e2e_postgres, e2e_s3):
+    """
+    Combines connection details from both containers into a dictionary
+    suitable for passing as environment variables to the CLI.
+    """
+    pg_url = e2e_postgres.get_connection_url()
+
+    return {
+        "PG_URI": pg_url,
+        "PG_USER": e2e_postgres.username,
+        "PG_PASSWORD": e2e_postgres.password,
+        "S3_ENDPOINT": e2e_s3["endpoint"],
+        "S3_ACCESS_KEY": e2e_s3["access_key"],
+        "S3_SECRET_KEY": e2e_s3["secret_key"],
+        "WAREHOUSE_PATH": f"s3://{TEST_BUCKET}/warehouse",
+    }
+
+
+@pytest.fixture
+def catalog_client(e2e_infrastructure):
+    """
+    Returns a PyIceberg catalog client connected to the test infrastructure.
+    """
+    return load_catalog(
+        TARGET_CATALOG_NAME,
+        **{
+            "type": "sql",
+            "uri": e2e_infrastructure["PG_URI"],
+            "warehouse": e2e_infrastructure["WAREHOUSE_PATH"],
+            "s3.endpoint": e2e_infrastructure["S3_ENDPOINT"],
+            "s3.access-key-id": e2e_infrastructure["S3_ACCESS_KEY"],
+            "s3.secret-access-key": e2e_infrastructure["S3_SECRET_KEY"],
+            "s3.region": "us-east-1",
+        },
+    )
+
+
+@pytest.fixture
+def unique_db_name(unique_db_name, catalog_client):
+    """
+    Overrides the conftest fixture: the target catalog is shared by the whole session, so each test
+    drops its own database afterwards. Otherwise later runs would plan it as an orphan (DROP).
+    """
+    yield unique_db_name
+
+    try:
+        table_identifiers = catalog_client.list_tables(unique_db_name)
+    except NoSuchNamespaceError:
+        return  # e.g. a dry-run test never created it
+    for table_identifier in table_identifiers:
+        catalog_client.drop_table(table_identifier)
+    catalog_client.drop_namespace(unique_db_name)
+
+
+def run_main_safe(args):
+    """Wrapper to run main() in-process."""
+    try:
+        main(args)
+        return 0
+    except SystemExit as e:
+        return e.code
+    except Exception as e:
+        pytest.fail(f"Tool crashed with exception: {e}")
+
+
+def build_cli_args(schemas_dir, infrastructure, mode="apply", allow_drops=False, ddl_format="yaml"):
+    """Helper to construct the heavy argument list."""
+    cmd = [
+        "--schemas-dir",
+        str(schemas_dir),
+        "--target-catalog-name",
+        TARGET_CATALOG_NAME,
+        "--mode",
+        mode,
+        "--ddl-format",
+        ddl_format,  # Explicitly set format
+        "jdbc",
+        "--uri",
+        infrastructure["PG_URI"],
+        "--warehouse",
+        infrastructure["WAREHOUSE_PATH"],
+        "--s3-endpoint",
+        infrastructure["S3_ENDPOINT"],
+        "--s3-region",
+        "us-east-1",
+        "--db-user",
+        infrastructure["PG_USER"],
+        "--db-password",
+        infrastructure["PG_PASSWORD"],
+        "--s3-access-key",
+        infrastructure["S3_ACCESS_KEY"],
+        "--s3-secret-key",
+        infrastructure["S3_SECRET_KEY"],
+    ]
+    if allow_drops:
+        cmd.insert(4, "--allow-drops")
+    return cmd
+
+
+def create_database_file(schemas_dir: Path, namespace: str):
+    """
+    Creates the required Database definition file.
+    """
+    data = {"kind": "Database", "database_name": namespace}
+    (schemas_dir / f"{namespace}_db.yaml").write_text(yaml.dump(data))
+
+
+def create_schema_file(
+    path: Path, namespace: str, table_name: str, columns: list[dict], partitioning: list[str] | None = None
+):
+    """
+    Creates a Table definition file.
+    """
+    data: dict[str, Any] = {
+        "kind": "Table",
+        "format": "iceberg",
+        "database_name": namespace,
+        "table_name": table_name,
+        "columns": columns,
+    }
+    if partitioning:
+        data["partitioning"] = partitioning
+
+    path.write_text(yaml.dump(data))
+    return path
+
+
+@pytest.mark.e2e
+def test_full_lifecycle_fresh_install(e2e_infrastructure, tmp_path, unique_db_name, catalog_client):
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+
+    # 1. Define Database
+    create_database_file(schemas_dir, unique_db_name)
+
+    # 2. Define Table
+    create_schema_file(
+        schemas_dir / "users.yaml",
+        unique_db_name,
+        "users",
+        [{"name": "user_id", "type": "long"}, {"name": "name", "type": "string"}],
+    )
+
+    # 3. Run Apply
+    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure)) == 0
+
+    # 4. Verify State
+    table = catalog_client.load_table(f"{unique_db_name}.users")
+    assert len(table.schema().fields) == 2
+    assert table.schema().fields[1].name == "name"
+
+
+@pytest.mark.e2e
+def test_schema_evolution_add_column(e2e_infrastructure, tmp_path, unique_db_name, catalog_client):
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+
+    # 1. Define Database
+    create_database_file(schemas_dir, unique_db_name)
+
+    # 2. V1 Table
+    schema_file = schemas_dir / "logs.yaml"
+    create_schema_file(schema_file, unique_db_name, "logs", [{"name": "msg", "type": "string"}])
+
+    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure)) == 0
+
+    # 3. V2 Table (Add column)
+    create_schema_file(
+        schema_file, unique_db_name, "logs", [{"name": "msg", "type": "string"}, {"name": "level", "type": "int"}]
+    )
+
+    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure)) == 0
+
+    # 4. Verify
+    table = catalog_client.load_table(f"{unique_db_name}.logs")
+    assert len(table.schema().fields) == 2
+    assert table.schema().fields[1].name == "level"
+
+
+@pytest.mark.e2e
+def test_dry_run_safety(e2e_infrastructure, tmp_path, unique_db_name, catalog_client):
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+
+    create_database_file(schemas_dir, unique_db_name)
+    create_schema_file(schemas_dir / "ghost.yaml", unique_db_name, "ghost", [{"name": "id", "type": "int"}])
+
+    # 1. Run Dry Run
+    cmd = build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run")
+    assert run_main_safe(cmd) == 0
+
+    # 2. Verify it DOES NOT exist
+    with pytest.raises(NoSuchTableError):
+        catalog_client.load_table(f"{unique_db_name}.ghost")
+
+
+@pytest.mark.e2e
+def test_idempotency_no_changes(e2e_infrastructure, tmp_path, unique_db_name, catalog_client, capsys):
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+
+    create_database_file(schemas_dir, unique_db_name)
+    create_schema_file(schemas_dir / "items.yaml", unique_db_name, "items", [{"name": "id", "type": "int"}])
+
+    # Run 1
+    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure)) == 0
+    capsys.readouterr()
+
+    # Run 2: a dry-run right after apply must report the target as in sync
+    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run")) == 0
+    output = capsys.readouterr().out
+    assert "already in sync" in output, output
+
+    # Verify integrity: the local staging location must not leak into the target as a table property
+    table = catalog_client.load_table(f"{unique_db_name}.items")
+    assert len(table.schema().fields) == 1
+    assert "location" not in table.properties
+
+
+@pytest.mark.e2e
+def test_sql_database_with_dbproperties_apply_then_dry_run_in_sync(
+    e2e_infrastructure, tmp_path, unique_db_name, catalog_client, capsys
+):
+    """SQL database definitions can declare WITH DBPROPERTIES; they reach the target and stay in sync."""
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+    (schemas_dir / "db.sql").write_text(
+        f"CREATE DATABASE {unique_db_name} COMMENT 'sales' "
+        "WITH DBPROPERTIES ('team' = 'data_eng', 'cost.center' = 'mkt_101');"
+    )
+    (schemas_dir / "orders.sql").write_text(f"CREATE TABLE {unique_db_name}.orders (id BIGINT) USING iceberg")
+
+    # Run 1: apply
+    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure, ddl_format="sql")) == 0
+    capsys.readouterr()
+
+    ns_props = catalog_client.load_namespace_properties(unique_db_name)
+    assert ns_props["team"] == "data_eng"
+    assert ns_props["cost.center"] == "mkt_101"
+    assert ns_props["comment"] == "sales"
+    assert "owner" not in ns_props
+
+    # Run 2: a dry-run right after apply must report the target as in sync
+    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run", ddl_format="sql")) == 0
+    output = capsys.readouterr().out
+    assert "already in sync" in output, output
+
+
+@pytest.mark.e2e
+def test_drop_column_protection(e2e_infrastructure, tmp_path, unique_db_name, catalog_client):
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+
+    create_database_file(schemas_dir, unique_db_name)
+
+    # 1. Create with 2 cols
+    schema_file = schemas_dir / "safe.yaml"
+    create_schema_file(
+        schema_file, unique_db_name, "safe_table", [{"name": "a", "type": "int"}, {"name": "b", "type": "int"}]
+    )
+    run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure))
+
+    # 2. Remove col 'b' from file
+    create_schema_file(schema_file, unique_db_name, "safe_table", [{"name": "a", "type": "int"}])
+
+    # 3. Run WITHOUT allow-drops -> Expect Failure
+    cmd_fail = build_cli_args(schemas_dir, e2e_infrastructure, allow_drops=False)
+    assert run_main_safe(cmd_fail) != 0
+
+    # Verify column 'b' still exists (Validation that the drop was blocked)
+    table = catalog_client.load_table(f"{unique_db_name}.safe_table")
+    assert len(table.schema().fields) == 2

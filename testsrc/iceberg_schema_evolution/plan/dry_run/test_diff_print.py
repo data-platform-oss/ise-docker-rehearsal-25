@@ -1,0 +1,161 @@
+import pytest
+from pyiceberg.types import IntegerType, NestedField
+from rich.console import Console
+
+from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
+from iceberg_schema_evolution.plan.diff.table_diff import SchemaDiff, TableDiff
+from iceberg_schema_evolution.plan.dry_run.diff_print import print_visual_diff
+
+
+@pytest.fixture
+def console():
+    """Returns a console that captures output instead of printing to stdout."""
+    # width=120 ensures tables don't wrap unexpectedly during assertions
+    return Console(record=True, width=120)
+
+
+def test_print_visual_diff_database_properties(console):
+    """Verifies output for database property additions and removals."""
+    diff = DatabaseDiff(
+        has_changes=True, properties_to_set={"owner": "data-team", "ttl": "30d"}, properties_to_remove=["legacy_tag"]
+    )
+
+    print_visual_diff(console, "test_db", diff)
+    output = console.export_text()
+
+    assert "DATABASE UPDATE: test_db" in output
+    assert "Property Changes" in output
+    # Check Set
+    assert "owner" in output
+    assert "SET" in output
+    assert "'data-team'" in output
+    # Check Remove
+    assert "legacy_tag" in output
+    assert "REMOVED" in output
+
+
+def test_print_visual_diff_database_no_properties(console):
+    """Verifies output format when a DB diff exists but has no property changes."""
+    diff = DatabaseDiff(has_changes=True)  # Defaults to empty sets
+
+    print_visual_diff(console, "empty_db_diff", diff)
+    output = console.export_text()
+
+    assert "DATABASE UPDATE: empty_db_diff" in output
+    assert "Property Changes" not in output
+
+
+def test_print_visual_diff_table_schema_add_drop(console):
+    """Verifies visualization of adding and dropping columns."""
+    schema_diff = SchemaDiff(
+        columns_to_add=[NestedField(1, "new_col", IntegerType(), required=False)],
+        columns_to_drop=["old_col"],
+        columns_to_alter=[],
+    )
+    diff = TableDiff(has_changes=True, schema_diff=schema_diff)
+
+    print_visual_diff(console, "schema_table", diff)
+    output = console.export_text()
+
+    assert "TABLE UPDATE: schema_table" in output
+    assert "Schema Evolution" in output
+    # Add
+    assert "new_col" in output
+    assert "ADD" in output
+    assert "int" in output
+    # Drop
+    assert "old_col" in output
+    assert "DROP" in output
+
+
+def test_print_visual_diff_table_schema_alter(console):
+    """Verifies details for column alterations (Type, Nullability, Doc)."""
+    schema_diff = SchemaDiff(
+        columns_to_add=[],
+        columns_to_drop=[],
+        columns_to_alter=[
+            {"column": "id", "desired": "long", "required": True},
+            {"column": "desc", "doc": "new description"},
+        ],
+    )
+    diff = TableDiff(has_changes=True, schema_diff=schema_diff)
+
+    print_visual_diff(console, "alter_table", diff)
+    output = console.export_text()
+
+    # Alter 1
+    assert "id" in output
+    assert "ALTER" in output
+    assert "Type -> long" in output
+    assert "Nullability -> Required" in output
+
+    # Alter 2
+    assert "desc" in output
+    assert "Doc updated" in output
+
+
+def test_print_visual_diff_table_properties(console):
+    """Verifies table property updates."""
+    diff = TableDiff(
+        has_changes=True,
+        schema_diff=SchemaDiff([], [], []),
+        properties_to_set={"format-version": "2"},
+        properties_to_remove=["obsolete-prop"],
+    )
+
+    print_visual_diff(console, "prop_table", diff)
+    output = console.export_text()
+
+    assert "Table Properties" in output
+    assert "format-version" in output
+    assert "2" in output
+    assert "obsolete-prop" in output
+    assert "REMOVED" in output
+
+
+def test_print_visual_diff_table_partitioning(console):
+    """Verifies warning message for partition spec changes."""
+    diff = TableDiff(has_changes=True, schema_diff=SchemaDiff([], [], []), partition_spec_changed=True)
+
+    print_visual_diff(console, "part_table", diff)
+    output = console.export_text()
+
+    assert "Partition Spec Update Detected" in output
+
+
+def test_print_visual_diff_table_sort_order(console):
+    """Verifies warning message for sort order changes."""
+    diff = TableDiff(has_changes=True, schema_diff=SchemaDiff([], [], []), sort_order_changed=True)
+
+    print_visual_diff(console, "sort_table", diff)
+    output = console.export_text()
+
+    assert "Sort Order Update Detected" in output
+
+
+def test_print_visual_diff_unknown_type(console):
+    """Verifies handling of unknown diff objects."""
+
+    class UnknownDiff:
+        pass
+
+    print_visual_diff(console, "weird_resource", UnknownDiff())
+    output = console.export_text()
+
+    assert "Unknown diff type for weird_resource" in output
+
+
+def test_print_table_diff_format_version_upgrade_and_downgrade(console):
+    # given
+    upgrade = TableDiff(has_changes=True, current_format_version=1, desired_format_version=2)
+    downgrade = TableDiff(has_changes=True, current_format_version=2, desired_format_version=1)
+
+    # when
+    print_visual_diff(console, "db.up", upgrade)
+    print_visual_diff(console, "db.down", downgrade)
+
+    # then
+    output = console.export_text()
+    assert "Format Version Upgrade v1 -> v2" in output
+    assert "--allow-format-upgrade" in output
+    assert "Format Version v2 -> v1: no downgrades" in output

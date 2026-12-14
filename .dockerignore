@@ -1,0 +1,10 @@
+# The image is built from pyproject.toml, uv.lock, README.md, src/ and docker-entrypoint.sh.
+# The wheel and the jars arrive through named contexts (dist, jars), never from here.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+!docker-entrypoint.sh
+**/__pycache__
+**/*.py[oc]

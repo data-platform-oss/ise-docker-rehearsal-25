@@ -1,0 +1,2 @@
+CREATE
+DATABASE bronze_db;

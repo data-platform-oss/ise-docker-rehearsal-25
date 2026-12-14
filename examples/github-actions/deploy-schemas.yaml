@@ -1,0 +1,99 @@
+# Example: deploy Iceberg schemas from *your* repository with this tool.
+#
+# Copy this to .github/workflows/ in the repository that holds your schema files.
+# Flow: a dry-run job shows the plan, then an apply job waits behind a GitHub
+# Environment approval gate.
+#
+# Configure in that repository:
+#   Environments: two per target, e.g. "prod-plan" (no reviewers, used by dry-run) and
+#                 "prod" (required reviewers, used by apply). Environment secrets are only
+#                 visible to jobs that reference the environment, so both hold:
+#     variables: TARGET_CATALOG_NAME, JDBC_URI, WAREHOUSE, S3_ENDPOINT, S3_REGION (optional)
+#     secrets:   DB_USER, DB_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY
+#   The runner must be able to reach your catalog DB and object store; that usually
+#   means a self-hosted runner inside your network.
+
+name: Deploy schemas
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        type: environment
+      allow_drops:
+        description: Allow DROP of tables/databases that were removed from the schema files
+        required: false
+        type: boolean
+        default: false
+      allow_format_upgrade:
+        description: Allow upgrading table format versions declared in the schema files (irreversible)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # Pin an exact version. The image already contains Java and the Spark jars.
+  IMAGE: ghcr.io/OWNER/REPO:X.Y.Z
+  SCHEMAS_PATH: schemas # directory with your .sql / .yaml schema files
+  DDL_FORMAT: yaml
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest # or self-hosted, if the catalog is only reachable from your network
+    environment: ${{ inputs.environment }}-plan # an environment *without* reviewers, holding the same vars/secrets
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Dry run
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/$SCHEMAS_PATH:/schemas:ro" \
+            -e MODE=dry-run -e DDL_FORMAT -e NO_COLOR=1 \
+            -e SCHEMAS_GIT_SHA="$GITHUB_SHA" \
+            -e TARGET_CATALOG_NAME -e JDBC_URI -e WAREHOUSE -e S3_ENDPOINT -e S3_REGION \
+            -e DB_USER -e DB_PASSWORD -e S3_ACCESS_KEY -e S3_SECRET_KEY \
+            "$IMAGE"
+        env:
+          TARGET_CATALOG_NAME: ${{ vars.TARGET_CATALOG_NAME }}
+          JDBC_URI: ${{ vars.JDBC_URI }}
+          WAREHOUSE: ${{ vars.WAREHOUSE }}
+          S3_ENDPOINT: ${{ vars.S3_ENDPOINT }}
+          S3_REGION: ${{ vars.S3_REGION || 'us-east-1' }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+          S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
+
+  apply:
+    needs: dry-run
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }} # required reviewers configured here = approval gate
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Apply
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/$SCHEMAS_PATH:/schemas:ro" \
+            -e MODE=apply -e ALLOW_DROPS -e ALLOW_FORMAT_UPGRADE -e DDL_FORMAT -e NO_COLOR=1 \
+            -e SCHEMAS_GIT_SHA="$GITHUB_SHA" \
+            -e TARGET_CATALOG_NAME -e JDBC_URI -e WAREHOUSE -e S3_ENDPOINT -e S3_REGION \
+            -e DB_USER -e DB_PASSWORD -e S3_ACCESS_KEY -e S3_SECRET_KEY \
+            "$IMAGE"
+        env:
+          ALLOW_DROPS: ${{ inputs.allow_drops }}
+          ALLOW_FORMAT_UPGRADE: ${{ inputs.allow_format_upgrade }}
+          TARGET_CATALOG_NAME: ${{ vars.TARGET_CATALOG_NAME }}
+          JDBC_URI: ${{ vars.JDBC_URI }}
+          WAREHOUSE: ${{ vars.WAREHOUSE }}
+          S3_ENDPOINT: ${{ vars.S3_ENDPOINT }}
+          S3_REGION: ${{ vars.S3_REGION || 'us-east-1' }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+          S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}

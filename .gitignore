@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+.venv
+.idea
+.ruff_cache
+.vscode
+spark-warehouse
+.coverage
+junit-report.xml
+*junit-report.xml
+*.coverage
+coverage/

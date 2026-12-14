@@ -1,0 +1,52 @@
+# EditorConfig is awesome: https://EditorConfig.org
+
+# Top-most EditorConfig file
+root = true
+
+# =======================================================
+# 1. GLOBAL DEFAULTS
+# =======================================================
+[*]
+indent_style = space
+indent_size = 4
+# Force LF (Linux) line endings.
+# This ensures the editor saves files that WSL and Docker can read immediately.
+end_of_line = lf
+charset = utf-8
+trim_trailing_whitespace = true
+insert_final_newline = true
+
+# =======================================================
+# 2. PYTHON SPECIALIZATION
+# =======================================================
+[*.py]
+# Python standard is 4 spaces.
+# Most editors know this, but explicit is better than implicit.
+indent_size = 4
+# Max line length is usually handled by linters (Black/Ruff),
+# but setting it here helps some editors draw a guide line.
+max_line_length = 120
+
+# =======================================================
+# 3. DATA & CONFIGS (YAML / JSON)
+# =======================================================
+# Many data tools (Kubernetes, dbt, GitHub Actions) use YAML.
+# 2 spaces is the industry standard for YAML/JSON to keep nesting readable.
+[*.{json,yaml,yml,md}]
+indent_size = 2
+
+# =======================================================
+# 4. EXCEPTIONS
+# =======================================================
+
+# Makefiles MUST use tabs. If this is set to spaces, the Makefile will break.
+[Makefile]
+indent_style = tab
+
+# Windows Scripts should retain CRLF to run natively on Windows if needed
+[*.{bat,cmd,ps1}]
+end_of_line = crlf
+
+# Markdown often uses trailing whitespace for line breaks (two spaces at end)
+[*.md]
+trim_trailing_whitespace = false

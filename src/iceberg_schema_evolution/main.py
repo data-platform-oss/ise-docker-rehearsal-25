@@ -1,0 +1,216 @@
+import logging
+import sys
+import traceback
+import uuid
+
+from rich.console import Console
+
+from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import DDLsFileFormat
+from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files import sql_schemas_file_loader
+from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files import yaml_schemas_file_loader
+from iceberg_schema_evolution.catalogs.local.local_catalog import create_spark_session, load_local_catalog
+from iceberg_schema_evolution.catalogs.local.schemas_local_materializer import materialize_local_state
+from iceberg_schema_evolution.catalogs.target.target_catalog import (
+    build_catalog_props_from_jdbc_related_args,
+    load_target_catalog,
+)
+from iceberg_schema_evolution.cli.cmd_arg_parse import parse_args
+from iceberg_schema_evolution.logging import console as shared_console
+from iceberg_schema_evolution.logging import setup_logging
+from iceberg_schema_evolution.models import FORMAT_VERSION_PROPERTY, IcebergSupportedObjectType
+from iceberg_schema_evolution.plan.apply import db_apply, table_apply
+
+# Ensure you have the diff_print module created as shown below
+from iceberg_schema_evolution.plan.dry_run.diff_print import print_visual_diff
+from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
+from iceberg_schema_evolution.plan.plan import build_evolution_plans
+
+LOCAL_ICEBERG_CATALOG_NAME = "local_iceberg"
+
+logger = logging.getLogger(__name__)
+
+
+def main(argv: list[str] = None):
+    # 1. If no args provided (CLI usage), use sys.argv
+    if argv is None:
+        args = parse_args()
+    else:
+        # 2. If args provided (Test usage), parse those
+        args = parse_args(argv)
+
+    setup_logging(args.log_level)
+    console = shared_console
+    logger.info(f"Starting tool with log level: {args.log_level}")
+
+    console.print("[bold magenta]🚀 Iceberg Schema Evolution Tool[/bold magenta]")
+    console.print(
+        f"Mode: [bold cyan]{args.mode.upper()}[/bold cyan] | Format: [bold cyan]{args.ddl_format.upper()}[/bold cyan]"
+    )
+
+    if args.allow_drops:
+        console.print("[bold red]⚠️  WARNING: DROP Operations are ENABLED[/bold red]")
+    if getattr(args, "allow_format_upgrade", False):
+        console.print("[bold red]⚠️  WARNING: Table FORMAT UPGRADES are ENABLED[/bold red]")
+
+    try:
+        run_schema_evolution_pipeline(args, console, args.allow_drops)
+        console.print("\n[bold green]✅ Schema Evolution Completed Successfully![/bold green]")
+        sys.exit(0)
+
+    except Exception as e:
+        console.print("\n[bold red]💥 CRITICAL FAILURE[/bold red]")
+        console.print(f"Error: {str(e)}")
+        if args.mode == "apply":
+            traceback.print_exc()
+        sys.exit(1)
+
+
+def run_schema_evolution_pipeline(args, console: Console, allow_drops: bool):
+    run_id = f"run_id_{uuid.uuid4().hex}"
+
+    console.print("[bold]1. Loading Local Definitions...[/bold]")
+    loaded_ddls = _load_ddl_files(args.schemas_dir, args.ddl_format)
+    console.print(f"   Found {len(loaded_ddls.databases)} databases to process.")
+
+    console.print("[bold]2. Materializing Local State...[/bold]")
+    spark_overrides = dict(getattr(args, "spark_conf", None) or [])
+    with create_spark_session(LOCAL_ICEBERG_CATALOG_NAME, run_id, spark_overrides or None) as spark:
+        materialize_local_state(spark, loaded_ddls, DDLsFileFormat[args.ddl_format.upper()])
+
+        local_catalog = load_local_catalog(LOCAL_ICEBERG_CATALOG_NAME, run_id)
+        target_catalog = _init_target_catalog(args)
+        console.print("   [green]✓ Local staging & Target connection ready.[/green]\n")
+
+        console.print("[bold]3. Calculating Evolution Plans...[/bold]")
+        plans = build_evolution_plans(loaded_ddls, local_catalog, target_catalog)
+        console.print(f"   Generated {len(plans)} execution plans.\n")
+
+        _report_changes(console, plans)
+
+        if args.mode == "apply":
+            _execute_plans(console, target_catalog, plans, allow_drops, getattr(args, "allow_format_upgrade", False))
+        else:
+            _report_dry_run_summary(console, plans)
+
+
+def _load_ddl_files(schemas_dir: str, ddl_format: str):
+    fmt = DDLsFileFormat[ddl_format.upper()]
+    if fmt == DDLsFileFormat.YAML:
+        return yaml_schemas_file_loader.load_schemas_from_directory(schemas_dir)
+    return sql_schemas_file_loader.load_schemas_from_directory(schemas_dir)
+
+
+def _init_target_catalog(args):
+    if args.target_catalog_type == "jdbc":
+        target_props = build_catalog_props_from_jdbc_related_args(args)
+        return load_target_catalog(args.target_catalog_name, target_props)
+    raise ValueError(f"Unsupported target catalog type {args.target_catalog_type}")
+
+
+def _report_changes(console: Console, plans: list[EvolutionPlan]):
+    console.rule("[bold]Detected Changes[/bold]")
+    changes_found = False
+    for plan in plans:
+        if plan.action == PlanAction.NO_OP:
+            continue
+        changes_found = True
+        if plan.action == PlanAction.DROP:
+            console.print(f"[bold red]DROP DETECTED[/bold red]: {plan.identifier.fully_qualified_name}")
+        else:
+            print_visual_diff(console, plan.identifier.fully_qualified_name, plan.table_diff or plan.database_diff)
+
+    if not changes_found:
+        console.print("[dim]No changes detected.[/dim]")
+
+
+def _report_dry_run_summary(console: Console, plans: list[EvolutionPlan]):
+    count = sum(1 for p in plans if p.action != PlanAction.NO_OP)
+    if count > 0:
+        console.print(f"\n[yellow]⚠️  Dry Run Complete. Found {count} pending changes.[/yellow]")
+        console.print("Run with [bold]--mode apply[/bold] to execute them.")
+    else:
+        console.print("\n[bold green]✨ Target Catalog is already in sync.[/bold green]")
+
+
+def _execute_plans(
+    console: Console, catalog, plans: list[EvolutionPlan], allow_drops: bool, allow_format_upgrade: bool = False
+):
+    console.print("\n")
+    console.rule("[bold red]Executing Changes[/bold red]")
+
+    pending_plans = [p for p in plans if p.action != PlanAction.NO_OP]
+    if not pending_plans:
+        console.print("[bold green]Nothing to apply.[/bold green]")
+        return
+
+    for plan in pending_plans:
+        ident_str = plan.identifier.fully_qualified_name
+        action_str = f"{plan.action.value}"
+        console.print(f"Applying [bold]{action_str}[/bold] on [cyan]{ident_str}[/cyan]...", end=" ")
+
+        try:
+            if plan.action == PlanAction.CREATE:
+                _handle_create(catalog, plan)
+            elif plan.action == PlanAction.UPDATE:
+                _handle_update(catalog, plan, allow_drops, allow_format_upgrade)
+            elif plan.action == PlanAction.DROP:
+                _handle_drop(catalog, plan, allow_drops, console)
+
+            # Formatting: If not skipped, print DONE
+            if not (plan.action == PlanAction.DROP and not allow_drops):
+                console.print("[green]DONE[/green]")
+
+        except Exception as e:
+            console.print("[bold red]FAILED[/bold red]")
+            raise e
+
+
+def _handle_create(catalog, plan: EvolutionPlan):
+    meta = plan.desired_metadata
+    if plan.identifier.type == IcebergSupportedObjectType.NAMESPACE:
+        catalog.create_namespace(plan.identifier.db, properties=meta.properties)
+    else:
+        # The format version is a metadata field; PyIceberg takes it from the 'format-version' property on create
+        properties = dict(meta.properties)
+        if meta.format_version is not None:
+            properties[FORMAT_VERSION_PROPERTY] = str(meta.format_version)
+        catalog.create_table(
+            identifier=plan.identifier.fully_qualified_name,
+            schema=meta.schema,
+            partition_spec=meta.partition_spec,
+            sort_order=meta.sort_order,
+            properties=properties,
+        )
+
+
+def _handle_update(catalog, plan: EvolutionPlan, allow_drops: bool, allow_format_upgrade: bool = False):
+    if plan.identifier.type == IcebergSupportedObjectType.NAMESPACE:
+        db_apply.apply_diff_to_database(catalog, plan.identifier.db, plan.database_diff)
+    else:
+        table = catalog.load_table(plan.identifier.fully_qualified_name)
+        table_apply.apply_diff_to_table(table, plan.table_diff, allow_drops, allow_format_upgrade)
+
+
+def _handle_drop(catalog, plan: EvolutionPlan, allow_drops: bool, console: Console):
+    if not allow_drops:
+        console.print("[yellow]SKIPPED (Safety)[/yellow]", end="")
+        return
+
+    if plan.identifier.type == IcebergSupportedObjectType.TABLE:
+        catalog.drop_table(plan.identifier.fully_qualified_name)
+    elif plan.identifier.type == IcebergSupportedObjectType.NAMESPACE:
+        # FIX: Recursive drop for Namespaces
+        # PyIceberg fails if namespace is not empty. We must drop contents first.
+        try:
+            tables = catalog.list_tables(plan.identifier.db)
+            if tables:
+                console.print(
+                    f"\n      [dim]Recursively dropping {len(tables)} tables in {plan.identifier.db}...[/dim]", end=" "
+                )
+                for tbl in tables:
+                    catalog.drop_table(tbl)
+        except Exception:
+            # If list_tables fails (e.g. concurrent delete), try dropping namespace anyway
+            pass
+
+        catalog.drop_namespace(plan.identifier.db)

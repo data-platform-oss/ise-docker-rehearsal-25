@@ -1,0 +1,175 @@
+# syntax=docker/dockerfile:1
+###############################################################################
+# Schema Evolution CLI for Apache Iceberg: runner image
+#
+# The image is self-contained: Python, the CLI wheel, its locked dependencies,
+# a Temurin 17 JRE and the pinned Spark jars. At runtime it needs no access to
+# PyPI, Maven or apt: only to your catalog DB and object store.
+#
+# Two inputs can come from outside the build through BuildKit named contexts.
+# Each one has a fallback that builds it from this checkout:
+#
+#   dist  the CLI wheel (*.whl)    fallback: `uv build --wheel` from source
+#   jars  the Spark jars (*.jar)   fallback: fetched and sha256-verified by
+#                                  `python -m iceberg_schema_evolution.jars`
+#
+# ── Build ──────────────────────────────────────────────────────────────────
+#
+#   # From source (contributors, forks): needs PyPI + Maven Central or mirrors
+#   docker build -t schema-evolution:local .
+#
+#   # Release CI: reuse the exact wheel published to PyPI and the jars fetched once
+#   docker buildx build \
+#     --build-context dist=./dist \
+#     --build-context jars=./jars \
+#     -t ghcr.io/<owner>/<image>:X.Y.Z .
+#
+#   # A published version, or jars your security team has vetted
+#   pip download iceberg-schema-evolution==X.Y.Z --no-deps -d ./dist
+#   docker buildx build --build-context dist=./dist --build-context jars=./approved-jars .
+#
+#   # Corporate mirrors: passed as BuildKit secrets, so they never land in a
+#   # layer, the image history or an ARG. Credentials may be embedded in the URL.
+#   echo "https://user:token@nexus.example.com/repository/pypi/simple" > pypi_index_url
+#   echo "https://user:token@nexus.example.com/repository/maven"       > maven_repo_url
+#   docker build \
+#     --secret id=pypi_index_url,src=pypi_index_url \
+#     --secret id=maven_repo_url,src=maven_repo_url \
+#     --build-arg PYTHON_IMAGE=registry.example.com/python:3.11-slim-bookworm \
+#     --build-arg JAVA_IMAGE=registry.example.com/eclipse-temurin:17-jre \
+#     --build-arg UV_IMAGE=registry.example.com/astral-sh/uv:0.13.10 \
+#     -t schema-evolution:local .
+#
+# ── Run ────────────────────────────────────────────────────────────────────
+#
+#   docker run --rm -t \
+#     -v "$(pwd)/schemas:/schemas:ro" \
+#     -e TARGET_CATALOG_NAME=my_catalog \
+#     -e JDBC_URI=postgresql+psycopg2://host.docker.internal:5432/iceberg \
+#     -e WAREHOUSE=s3a://bucket/warehouse \
+#     -e S3_ENDPOINT=http://host.docker.internal:9000 \
+#     -e S3_ACCESS_KEY=... -e S3_SECRET_KEY=... \
+#     -e DB_USER=... -e DB_PASSWORD=... \
+#     schema-evolution:local                       # MODE=dry-run by default
+#
+#   docker run --rm ... -e MODE=apply -e ALLOW_DROPS=true schema-evolution:local
+#   docker run --rm schema-evolution:local --help  # flags go straight to the CLI
+#   docker run --rm -it schema-evolution:local bash
+#
+# See docker-entrypoint.sh for every supported environment variable.
+###############################################################################
+
+# Base images are ARGs so that enterprises can point them at a registry mirror.
+ARG PYTHON_IMAGE=python:3.11-slim-bookworm
+ARG JAVA_IMAGE=eclipse-temurin:17-jre
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.10
+
+FROM ${UV_IMAGE} AS uv
+
+# ---------------------------------------------------------------------------
+# Fallback for `dist`: build the wheel from this checkout
+# ---------------------------------------------------------------------------
+FROM ${PYTHON_IMAGE} AS wheel-build
+COPY --from=uv /uv /usr/local/bin/uv
+WORKDIR /src
+COPY pyproject.toml uv.lock README.md ./
+COPY src ./src
+RUN --mount=type=secret,id=pypi_index_url,required=false \
+    if [ -s /run/secrets/pypi_index_url ]; then export UV_DEFAULT_INDEX="$(cat /run/secrets/pypi_index_url)"; fi && \
+    uv build --wheel --out-dir /out
+
+# Overridable with: --build-context dist=<dir containing the .whl>
+FROM scratch AS dist
+COPY --from=wheel-build /out/*.whl /
+
+# ---------------------------------------------------------------------------
+# Builder: a venv with the locked dependencies plus the CLI wheel
+# ---------------------------------------------------------------------------
+FROM ${PYTHON_IMAGE} AS builder
+COPY --from=uv /uv /usr/local/bin/uv
+ENV UV_NO_CACHE=1
+RUN python -m venv /opt/venv
+
+# Dependencies come from uv.lock (exact versions + hashes), not from re-resolving
+# the version ranges in the wheel metadata, so the image is reproducible.
+RUN --mount=type=bind,source=pyproject.toml,target=/src/pyproject.toml \
+    --mount=type=bind,source=uv.lock,target=/src/uv.lock \
+    --mount=type=secret,id=pypi_index_url,required=false \
+    if [ -s /run/secrets/pypi_index_url ]; then export UV_DEFAULT_INDEX="$(cat /run/secrets/pypi_index_url)"; fi && \
+    cd /src && \
+    uv export --frozen --no-dev --no-emit-project --format requirements-txt -o /tmp/requirements.txt && \
+    uv pip install --python /opt/venv/bin/python --require-hashes -r /tmp/requirements.txt && \
+    rm /tmp/requirements.txt
+
+RUN --mount=type=bind,from=dist,target=/dist \
+    set -e; \
+    count=$(ls /dist/*.whl 2>/dev/null | wc -l); \
+    if [ "$count" -ne 1 ]; then echo "expected exactly one wheel in the dist context, found $count" >&2; exit 1; fi; \
+    uv pip install --python /opt/venv/bin/python --no-deps /dist/*.whl
+
+# ---------------------------------------------------------------------------
+# Fallback for `jars`: fetch the pinned Spark jars, sha256-verified
+# ---------------------------------------------------------------------------
+FROM builder AS jars-fetch
+RUN --mount=type=secret,id=maven_repo_url,required=false \
+    if [ -s /run/secrets/maven_repo_url ]; then export MAVEN_REPO_URL="$(cat /run/secrets/maven_repo_url)"; fi && \
+    /opt/venv/bin/python -m iceberg_schema_evolution.jars fetch --dest /jars
+
+# Overridable with: --build-context jars=<dir containing the .jar files>
+FROM scratch AS jars
+COPY --from=jars-fetch /jars/ /
+
+FROM ${JAVA_IMAGE} AS java
+
+# ---------------------------------------------------------------------------
+# Runtime
+# ---------------------------------------------------------------------------
+FROM ${PYTHON_IMAGE} AS runtime
+
+LABEL org.opencontainers.image.title="iceberg-schema-evolution" \
+      org.opencontainers.image.description="Declarative schema evolution CLI for Apache Iceberg" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+# Temurin JRE: same distribution as .sdkmanrc and CI, same path on amd64 and arm64.
+ENV JAVA_HOME=/opt/java/openjdk
+COPY --from=java /opt/java/openjdk /opt/java/openjdk
+
+COPY --from=builder /opt/venv /opt/venv
+
+# The jars are checked against the manifest at startup (missing jar = clear error).
+# --chmod: a supplied jars context may hold owner-only files; any UID must be able to read them.
+ENV SCHEMA_EVOLUTION_JARS_DIR=/opt/schema-evolution/jars
+COPY --chmod=0755 --from=jars / /opt/schema-evolution/jars/
+
+# TERM: Rich renders colours in `docker logs` / K8S log viewers. For plain text: TERM=dumb or NO_COLOR=1.
+# SPARK_LOCAL_IP: the Spark session is local-only. This avoids a hostname lookup that fails in
+#   sandboxes where the container's hostname doesn't resolve.
+ENV PATH="/opt/venv/bin:/opt/java/openjdk/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TERM=xterm-256color \
+    SPARK_LOCAL_IP=127.0.0.1
+
+# ---- Runtime configuration (all overridable; see docker-entrypoint.sh) ----
+ENV MODE="dry-run" \
+    DDL_FORMAT="yaml" \
+    ALLOW_DROPS="false" \
+    LOG_LEVEL="INFO" \
+    SCHEMAS_DIR="/schemas" \
+    S3_REGION="us-east-1"
+
+# Non-root (UID 1000). Arbitrary UIDs (OpenShift, GID 0) work too: the JVM's login needs a
+# passwd entry, so the entrypoint adds one at startup. This is the same approach as Apache Spark's
+# own Kubernetes entrypoint, and it's why /etc/passwd is group-0 writable. Nothing is written to
+# $HOME. With readOnlyRootFilesystem, mount a writable emptyDir at /tmp; arbitrary UIDs also
+# need /etc/passwd writable, so use UID 1000 in that case.
+RUN groupadd --gid 1000 app && \
+    useradd --uid 1000 --gid app --shell /bin/bash --create-home app && \
+    mkdir -p /schemas && chown app:app /schemas && \
+    chgrp 0 /etc/passwd && chmod g+w /etc/passwd
+
+COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+
+USER 1000:1000
+WORKDIR /home/app
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

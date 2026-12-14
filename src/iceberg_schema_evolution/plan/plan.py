@@ -1,0 +1,191 @@
+from dataclasses import replace
+
+from pyiceberg.catalog import Catalog
+from pyiceberg.exceptions import NoSuchTableError
+
+from iceberg_schema_evolution.catalogs.common_catalog_functions import extract_full_metadata
+from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import (
+    LoadedDatabase,
+    LoadedDDLs,
+    LoadedTable,
+)
+from iceberg_schema_evolution.models import (
+    ENGINE_DEFAULT_TABLE_PROPERTIES,
+    FORMAT_VERSION_PROPERTY,
+    MAX_TARGET_FORMAT_VERSION,
+    IcebergIdentifier,
+    IcebergMetadata,
+    IcebergSupportedObjectType,
+)
+from iceberg_schema_evolution.plan.diff.db_diff import calculate_database_diff
+from iceberg_schema_evolution.plan.diff.table_diff import calculate_table_diff
+from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
+
+
+def build_evolution_plans(
+    loaded_ddls: LoadedDDLs, local_catalog: Catalog, target_catalog: Catalog
+) -> list[EvolutionPlan]:
+    """
+    Orchestrates the comparison process.
+    Strategy: "Make Target look like Local".
+    """
+    plans: list[EvolutionPlan] = []
+
+    # 1. Snapshot Remote State (Databases)
+    # We fetch this once to handle both "Create DB" and "Drop DB" logic efficiently
+    existing_remote_dbs = _get_existing_remote_namespaces(target_catalog)
+    local_db_names = set(loaded_ddls.databases.keys())
+
+    # --- PHASE A: SYNC LOCAL -> REMOTE (Create, Update, No-Op) ---
+    for db_name, loaded_db in loaded_ddls.databases.items():
+        # A1. Database Plan
+        db_plan = _create_database_plan(loaded_db, local_catalog, target_catalog, existing_remote_dbs)
+        plans.append(db_plan)
+
+        # A2. Table Plans (Create/Update/No_Op/Drop)
+        plans.extend(
+            _sync_tables_in_database(
+                loaded_db, local_catalog, target_catalog, db_exists_in_target=(db_name in existing_remote_dbs)
+            )
+        )
+
+    # --- PHASE B: SYNC REMOTE -> LOCAL (Drop Stale Databases) ---
+    for remote_db in existing_remote_dbs:
+        # Ignore system databases (optional, but good practice)
+        if remote_db == "information_schema":
+            continue
+
+        if remote_db not in local_db_names:
+            # The DB exists in Target but not in Local YAML -> add to plan for Dropping
+            ident = IcebergIdentifier(catalog=None, db=remote_db, table=None, type=IcebergSupportedObjectType.NAMESPACE)
+            current_meta = extract_full_metadata(target_catalog, ident)
+
+            plans.append(
+                EvolutionPlan(
+                    identifier=ident,
+                    action=PlanAction.DROP,
+                    current_metadata=current_meta,
+                    desired_metadata=None,  # No desired state for a drop
+                )
+            )
+
+    return plans
+
+
+def _sync_tables_in_database(
+    loaded_db: LoadedDatabase, local: Catalog, target: Catalog, db_exists_in_target: bool
+) -> list[EvolutionPlan]:
+    """
+    Handles Create, Update, and Drop for tables within a specific database.
+    """
+    plans = []
+
+    # 1. Iterate Local Tables (Create / Update)
+    local_table_names = set()
+    for loaded_table in loaded_db.tables:
+        t_name = loaded_table.identifier.table
+        local_table_names.add(t_name)
+
+        # This will create Plans for Create/Update/No_Op
+        plans.append(_create_table_plan(loaded_table, local, target))
+
+    # 2. Identify Target Tables
+    if db_exists_in_target:
+        tables = target.list_tables(loaded_db.identifier.db)
+        # Normalize: list_tables returns identifiers (namespace, name)
+        remote_table_names = {t[1] for t in tables}
+    else:
+        remote_table_names = set()
+
+    # 3. Iterate Remote Tables (Drop)
+    # If a table is in Remote but NOT in Local - consider it for dropping
+    for remote_t in remote_table_names:
+        if remote_t not in local_table_names:
+            ident = IcebergIdentifier(
+                catalog=None, db=loaded_db.identifier.db, table=remote_t, type=IcebergSupportedObjectType.TABLE
+            )
+
+            # Fetch metadata one last time so the plan records what is being deleted
+            # If this fetch fails, we also want to crash (Fail Fast).
+            current_meta = extract_full_metadata(target, ident)
+
+            plans.append(
+                EvolutionPlan(
+                    identifier=ident, action=PlanAction.DROP, current_metadata=current_meta, desired_metadata=None
+                )
+            )
+
+    return plans
+
+
+def _get_existing_remote_namespaces(target_catalog: Catalog) -> set[str]:
+    remote_ns_tuples = target_catalog.list_namespaces()
+    return {ns[0] for ns in remote_ns_tuples if ns}
+
+
+def _create_database_plan(
+    loaded_db: LoadedDatabase, local_catalog: Catalog, target_catalog: Catalog, existing_remote_dbs: set[str]
+) -> EvolutionPlan:
+    db_ident = loaded_db.identifier
+    desired_meta = extract_full_metadata(local_catalog, db_ident)
+
+    if loaded_db.identifier.db not in existing_remote_dbs:
+        return EvolutionPlan(identifier=db_ident, action=PlanAction.CREATE, desired_metadata=desired_meta)
+
+    current_meta = extract_full_metadata(target_catalog, db_ident)
+    diff = calculate_database_diff(current_meta, desired_meta)
+
+    return EvolutionPlan(
+        identifier=db_ident,
+        action=PlanAction.UPDATE if diff.has_changes else PlanAction.NO_OP,
+        current_metadata=current_meta,
+        desired_metadata=desired_meta,
+        database_diff=diff,
+    )
+
+
+def _create_table_plan(loaded_table: LoadedTable, local_catalog: Catalog, target_catalog: Catalog) -> EvolutionPlan:
+    table_ident = loaded_table.identifier
+    desired_meta = extract_full_metadata(local_catalog, table_ident)
+    _check_target_can_write_format_version(table_ident, desired_meta.format_version)
+
+    try:
+        current_meta = extract_full_metadata(target_catalog, table_ident)
+        diff = calculate_table_diff(current_meta, _as_declared(desired_meta, loaded_table.declared_properties))
+
+        return EvolutionPlan(
+            identifier=table_ident,
+            action=PlanAction.UPDATE if diff.has_changes else PlanAction.NO_OP,
+            current_metadata=current_meta,
+            desired_metadata=desired_meta,
+            table_diff=diff,
+        )
+
+    except NoSuchTableError:
+        return EvolutionPlan(identifier=table_ident, action=PlanAction.CREATE, desired_metadata=desired_meta)
+
+
+def _check_target_can_write_format_version(table_ident: IcebergIdentifier, format_version: int | None) -> None:
+    if format_version is not None and format_version > MAX_TARGET_FORMAT_VERSION:
+        raise ValueError(
+            f"Table {table_ident.fully_qualified_name}: format version {format_version} cannot be written to the "
+            f"target (PyIceberg supports up to v{MAX_TARGET_FORMAT_VERSION})."
+        )
+
+
+def _as_declared(desired: IcebergMetadata, declared_properties: dict[str, str]) -> IcebergMetadata:
+    """
+    The view of the desired state that is diffed against an existing table: what the developer declared.
+    Engine defaults the local Spark run added, and the format version, count only when the schema file sets them,
+    so adopting a table created elsewhere does not change how it is written or which readers can open it.
+    """
+    declared_version = declared_properties.get(FORMAT_VERSION_PROPERTY)
+    return replace(
+        desired,
+        properties={
+            k: v
+            for k, v in desired.properties.items()
+            if k not in ENGINE_DEFAULT_TABLE_PROPERTIES or k in declared_properties
+        },
+        format_version=int(declared_version) if declared_version is not None else None,
+    )

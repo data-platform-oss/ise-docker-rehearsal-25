@@ -1,0 +1,221 @@
+from unittest.mock import MagicMock, patch
+
+import pytest
+from pyiceberg.catalog import Catalog
+from pyiceberg.exceptions import NoSuchTableError
+
+from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import (
+    LoadedDatabase,
+    LoadedDDLs,
+    LoadedTable,
+)
+from iceberg_schema_evolution.models import IcebergIdentifier, IcebergMetadata, IcebergSupportedObjectType
+from iceberg_schema_evolution.plan.models import PlanAction
+from iceberg_schema_evolution.plan.plan import _as_declared, build_evolution_plans
+
+
+@pytest.fixture
+def mock_local_catalog():
+    return MagicMock(spec=Catalog)
+
+
+@pytest.fixture
+def mock_target_catalog():
+    return MagicMock(spec=Catalog)
+
+
+@pytest.fixture
+def empty_metadata():
+    return IcebergMetadata(resource_type=IcebergSupportedObjectType.NAMESPACE, schema=None, properties={})
+
+
+def create_loaded_ddls(db_name="db1", table_names=["t1"]) -> LoadedDDLs:
+    """Helper to create the 'Loaded' YAML structure."""
+    db_ident = IcebergIdentifier(None, db_name, None, IcebergSupportedObjectType.NAMESPACE)
+    tables = []
+    for t in table_names:
+        t_ident = IcebergIdentifier(None, db_name, t, IcebergSupportedObjectType.TABLE)
+        tables.append(LoadedTable(identifier=t_ident, file_info=None))
+
+    db = LoadedDatabase(identifier=db_ident, file_info=None, tables=tables)
+    return LoadedDDLs(databases={db_name: db})
+
+
+@patch("iceberg_schema_evolution.plan.plan.extract_full_metadata")
+@patch("iceberg_schema_evolution.plan.plan.calculate_database_diff")
+@patch("iceberg_schema_evolution.plan.plan.calculate_table_diff")
+def test_plan_create_new_database_and_table(
+    mock_table_diff, mock_db_diff, mock_extract, mock_local_catalog, mock_target_catalog, empty_metadata
+):
+    """
+    Scenario: Target is empty. Local has DB 'marketing' and Table 'users'.
+    Expected: Plan CREATE for DB, Plan CREATE for Table.
+    """
+    # given
+    loaded_ddls = create_loaded_ddls("marketing", ["users"])
+
+    # Mock Target: No namespaces
+    mock_target_catalog.list_namespaces.return_value = []
+
+    # Mock Extract: Always returns some metadata
+    mock_extract.return_value = empty_metadata
+
+    # Mock Table Existence: Raises error on Target lookup
+    def extract_side_effect(catalog, ident):
+        if catalog == mock_target_catalog and ident.type == IcebergSupportedObjectType.TABLE:
+            raise NoSuchTableError("Missing")
+        return empty_metadata
+
+    mock_extract.side_effect = extract_side_effect
+
+    # when
+    plans = build_evolution_plans(loaded_ddls, mock_local_catalog, mock_target_catalog)
+
+    # then
+    assert len(plans) == 2
+    assert plans[0].action == PlanAction.CREATE
+    assert plans[1].action == PlanAction.CREATE
+
+
+@patch("iceberg_schema_evolution.plan.plan.extract_full_metadata")
+@patch("iceberg_schema_evolution.plan.plan.calculate_database_diff")
+@patch("iceberg_schema_evolution.plan.plan.calculate_table_diff")
+def test_plan_update_database_no_op_table(
+    mock_tbl_diff, mock_db_diff, mock_extract, mock_local_catalog, mock_target_catalog, empty_metadata
+):
+    """
+    Scenario: DB exists but properties changed. Table exists and matches exactly.
+    Expected: Plan UPDATE for DB, Plan NO_OP for Table.
+    """
+    # given
+    loaded_ddls = create_loaded_ddls("marketing", ["users"])
+
+    # Target has DB and Table
+    mock_target_catalog.list_namespaces.return_value = [("marketing",)]
+    mock_target_catalog.list_tables.return_value = [("marketing", "users")]
+
+    mock_extract.return_value = empty_metadata
+
+    # DB Diff says YES changes
+    mock_db_diff.return_value.has_changes = True
+
+    # Table Diff says NO changes
+    mock_tbl_diff.return_value.has_changes = False
+
+    # when
+    plans = build_evolution_plans(loaded_ddls, mock_local_catalog, mock_target_catalog)
+
+    # then
+    assert len(plans) == 2
+    assert plans[0].action == PlanAction.UPDATE
+    assert plans[1].action == PlanAction.NO_OP
+
+
+@patch("iceberg_schema_evolution.plan.plan.extract_full_metadata")
+def test_plan_drop_database(mock_extract, mock_local_catalog, mock_target_catalog, empty_metadata):
+    """
+    Scenario: Target has 'old_db'. Local has nothing.
+    Expected: Plan DROP for 'old_db'.
+    """
+    # given
+    loaded_ddls = LoadedDDLs(databases={})  # Empty local state
+
+    mock_target_catalog.list_namespaces.return_value = [("old_db",)]
+    mock_extract.return_value = empty_metadata
+
+    # when
+    plans = build_evolution_plans(loaded_ddls, mock_local_catalog, mock_target_catalog)
+
+    # then
+    assert len(plans) == 1
+    assert plans[0].identifier.db == "old_db"
+    assert plans[0].action == PlanAction.DROP
+
+
+@patch("iceberg_schema_evolution.plan.plan.extract_full_metadata")
+@patch("iceberg_schema_evolution.plan.plan.calculate_database_diff")
+@patch("iceberg_schema_evolution.plan.plan.calculate_table_diff")
+def test_sync_tables_drops_unknown_remote_tables(
+    mock_tbl_diff, mock_db_diff, mock_extract, mock_local_catalog, mock_target_catalog, empty_metadata
+):
+    """
+    Scenario:
+      - Local YAML has table 'users'.
+      - Target Catalog has tables 'users' AND 'legacy_data'.
+    Expected:
+      - 'users': NO_OP (step 2)
+      - 'legacy_data': DROP (step 3)
+    """
+    # given
+    loaded_ddls = create_loaded_ddls("marketing", ["users"])
+
+    mock_target_catalog.list_namespaces.return_value = [("marketing",)]
+    # Target has an EXTRA table "legacy_data"
+    mock_target_catalog.list_tables.return_value = [("marketing", "users"), ("marketing", "legacy_data")]
+
+    mock_extract.return_value = empty_metadata
+    # Ensure explicit matching says NO changes
+    mock_db_diff.return_value.has_changes = False
+    mock_tbl_diff.return_value.has_changes = False
+
+    # when
+    plans = build_evolution_plans(loaded_ddls, mock_local_catalog, mock_target_catalog)
+
+    # then
+    table_plans = [p for p in plans if p.identifier.type == IcebergSupportedObjectType.TABLE]
+    assert len(table_plans) == 2
+
+    # 1. Users -> NO_OP
+    users_plan = next(p for p in table_plans if p.identifier.table == "users")
+    assert users_plan.action == PlanAction.NO_OP
+
+    # 2. Legacy Data -> DROP
+    drop_plan = next(p for p in table_plans if p.identifier.table == "legacy_data")
+    assert drop_plan.action == PlanAction.DROP
+    assert drop_plan.desired_metadata is None
+
+
+def _table_meta(format_version, properties):
+    return IcebergMetadata(
+        resource_type=IcebergSupportedObjectType.TABLE,
+        schema=None,
+        properties=properties,
+        format_version=format_version,
+    )
+
+
+def test_as_declared_keeps_only_declared_engine_defaults_and_format_version():
+    # given: what the local Spark run produced
+    desired = _table_meta(2, {"write.parquet.compression-codec": "zstd", "team": "x"})
+
+    # when: nothing engine-related declared
+    view = _as_declared(desired, {"team": "x"})
+
+    # then
+    assert view.properties == {"team": "x"}
+    assert view.format_version is None
+    assert desired.format_version == 2  # the original (used for CREATE) is untouched
+
+    # when: both declared
+    view = _as_declared(desired, {"team": "x", "format-version": "2", "write.parquet.compression-codec": "zstd"})
+
+    # then
+    assert view.properties == {"write.parquet.compression-codec": "zstd", "team": "x"}
+    assert view.format_version == 2
+
+
+@patch("iceberg_schema_evolution.plan.plan.extract_full_metadata")
+def test_plan_fails_when_target_cannot_write_format_version(mock_extract, mock_local_catalog, mock_target_catalog):
+    """
+    Scenario: The local run materialized a format version PyIceberg cannot write (e.g. after a runtime bump to v3).
+    Expected: Planning fails with a clear error instead of creating the table with a different version.
+    """
+    # given
+    mock_target_catalog.list_namespaces.return_value = []
+    mock_extract.side_effect = lambda catalog, ident: (
+        _table_meta(3, {}) if ident.type == IcebergSupportedObjectType.TABLE else _table_meta(None, {})
+    )
+
+    # then
+    with pytest.raises(ValueError, match=r"db1\.t1: format version 3 cannot be written to the target"):
+        build_evolution_plans(create_loaded_ddls(), mock_local_catalog, mock_target_catalog)

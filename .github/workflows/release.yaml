@@ -1,0 +1,220 @@
+name: Release
+
+# Build once, ship twice: the wheel built here is the one published to PyPI *and* the
+# one installed in the Docker image. The Spark jars are fetched (sha256-verified) once
+# here, baked into the image, and attached to the GitHub Release for air-gapped pip users.
+#
+# One-time setup:
+#   - PyPI: add a Trusted Publisher for this repo, workflow "release.yaml", environment "pypi".
+#   - GHCR: nothing; GITHUB_TOKEN is used.
+#   - If main is branch-protected, allow GitHub Actions to push the release commit and tag.
+#
+# Forks / enterprises can redirect the outputs with repository variables (no edits needed):
+#   PYPI_PUBLISH_URL  + secret PYPI_PUBLISH_TOKEN                        (e.g. an internal PyPI)
+#   IMAGE_REGISTRY    + secrets IMAGE_REGISTRY_USERNAME / IMAGE_REGISTRY_PASSWORD
+#   IMAGE_NAME        (default: <owner>/<repo>)
+#   RUNNER            (default: ubuntu-latest)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - ".github/**"
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yaml
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+
+  release:
+    needs: test
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+    outputs:
+      released: ${{ steps.semver.outputs.release_needed }}
+      tag: ${{ steps.semver.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Python
+        uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3
+        with:
+          python-version-file: .python-version
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+
+      - name: Determine next version
+        id: semver
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LAST_TAG=$(uvx --from python-semantic-release semantic-release version --print-last-released-tag 2>/dev/null || echo "")
+          NEXT_TAG=$(uvx --from python-semantic-release semantic-release version --print-tag 2>/dev/null || echo "")
+
+          if [ -z "$NEXT_TAG" ] || [ "$NEXT_TAG" = "$LAST_TAG" ]; then
+            echo "release_needed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No release needed (last: ${LAST_TAG:-none})."
+          else
+            echo "release_needed=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
+            echo "::notice::Releasing $NEXT_TAG (last: ${LAST_TAG:-none})."
+          fi
+
+      # Bumps the version, updates CHANGELOG.md, commits, tags, pushes and creates the GitHub Release.
+      - name: Create release
+        if: steps.semver.outputs.release_needed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: uvx --from python-semantic-release semantic-release version --skip-build
+
+      - name: Build wheel and sdist
+        if: steps.semver.outputs.release_needed == 'true'
+        run: uv build --out-dir dist
+
+      - name: Fetch Spark jars (sha256-verified)
+        if: steps.semver.outputs.release_needed == 'true'
+        run: uv run --frozen --no-dev python -m iceberg_schema_evolution.jars fetch --dest jars
+
+      - name: Attach artifacts to the GitHub Release
+        if: steps.semver.outputs.release_needed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.semver.outputs.tag }}
+        run: |
+          tar -czf "spark-jars-${TAG}.tar.gz" -C jars .
+          (cd dist && sha256sum -- *) > SHA256SUMS
+          sha256sum "spark-jars-${TAG}.tar.gz" >> SHA256SUMS
+          (cd jars && sha256sum -- *.jar) >> SHA256SUMS
+          gh release upload "$TAG" dist/* "spark-jars-${TAG}.tar.gz" SHA256SUMS --clobber
+
+      - name: Upload dist
+        if: steps.semver.outputs.release_needed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+      - name: Upload jars
+        if: steps.semver.outputs.release_needed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: jars
+          path: jars/
+          if-no-files-found: error
+
+  publish-pypi:
+    needs: release
+    if: needs.release.outputs.released == 'true'
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    environment: pypi
+    permissions:
+      id-token: write # PyPI Trusted Publishing (OIDC): no long-lived token stored
+    steps:
+      - name: Download dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: dist
+          path: dist
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+
+      - name: Publish
+        env:
+          PYPI_PUBLISH_URL: ${{ vars.PYPI_PUBLISH_URL }}
+          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_PUBLISH_TOKEN }}
+        run: |
+          if [ -n "$PYPI_PUBLISH_URL" ]; then
+            uv publish --publish-url "$PYPI_PUBLISH_URL" dist/*
+          else
+            unset UV_PUBLISH_TOKEN
+            uv publish --trusted-publishing always dist/*
+          fi
+
+  publish-image:
+    needs: release
+    if: needs.release.outputs.released == 'true'
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY: ${{ vars.IMAGE_REGISTRY || 'ghcr.io' }}
+      IMAGE_NAME: ${{ vars.IMAGE_NAME || github.repository }}
+    steps:
+      # Dockerfile, uv.lock and entrypoint from the release commit, so they match the wheel.
+      - name: Checkout release tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+
+      - name: Download dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: dist
+          path: dist
+
+      - name: Download jars
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: jars
+          path: jars
+
+      # The dist context must hold exactly one file type the Dockerfile picks up: the wheel.
+      - name: Keep only the wheel
+        run: find dist -type f ! -name '*.whl' -delete && ls -l dist jars
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+
+      - name: Log in to registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.IMAGE_REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.IMAGE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.release.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.release.outputs.tag }}
+            type=raw,value=latest
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          build-contexts: |
+            dist=./dist
+            jars=./jars
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true

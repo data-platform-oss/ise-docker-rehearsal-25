@@ -1,0 +1,132 @@
+[project]
+name = "iceberg-schema-evolution"
+version = "0.1.0"
+description = "Schema evolution CLI tool for Apache Iceberg."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "pyspark==3.5.7",
+    "pyiceberg[sql-postgres,sql-sqlite,pyarrow]==0.10.0",
+    "sqlglot==28.5.0",
+    "pyyaml>=6.0.3",
+    "jinja2>=3.1.6",
+    "jsonschema>=4.25.1",
+    "rich>=14.2.0",
+]
+
+# --- 1. Semantic Release Configuration ---
+[tool.semantic_release]
+version_variables = [
+    "pyproject.toml:version"
+]
+version_toml = [
+    "pyproject.toml:project.version"
+]
+branch = "main"
+build_command = "uv build" 
+
+# Use "Conventional" style commits (feat: ..., fix: ...)
+commit_parser = "conventional" 
+
+# Formatting for the git tag (e.g., v1.0.0)
+tag_format = "v{version}"
+
+# Safety: Don't bump major version (1.0.0) just because of a breaking change 
+# if you are still in 0.x.y development. Set to true when ready for 1.0.
+major_on_zero = false 
+
+[tool.semantic_release.publish]
+upload_to_release = true
+dist_glob_patterns = ["dist/*"]
+upload_to_vcs_release = true
+
+[tool.semantic_release.branches.release]
+match = "main"
+prerelease = false
+
+# Only do prereleases for branches starting with "alpha/" or "beta/"
+[tool.semantic_release.branches.prerelease]
+match = "(alpha|beta)/.*"
+prerelease = true
+
+[tool.semantic_release.changelog.default_templates]
+changelog_file = "CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.5.1",
+    "ruff>=0.14.10",
+    "taskipy>=1.14.1",
+]
+test = [
+    "pytest>=9.0.2",
+    "pytest-cov>=7.0.0",
+    "pytest-mock>=3.15.1",
+    "pytest-xdist>=3.8.0",
+    "testcontainers[postgres]>=4.13.3",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project.scripts]
+iceberg-schema-evolution = "iceberg_schema_evolution.main:main"
+
+[tool.pyright]
+extraPaths = ["src/iceberg_schema_evolution/"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+exclude = [
+    "*.md",
+    "pyproject.toml",
+    ".git",
+    ".venv",
+    "build",
+    "dist"
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+extend-select = ["UP"]
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+addopts = "--import-mode=importlib -n2 --strict-config --strict-markers --cov=src/iceberg_schema_evolution/ --junitxml=junit-report.xml --cov-branch --cov-report xml:coverage/coverage.xml"
+pythonpath = "src/iceberg_schema_evolution"
+testpaths = [
+    "testsrc/iceberg_schema_evolution"
+]
+markers = [
+    'e2e: marks tests as slow end-to-end scenarios (deselect with "-m \"not e2e\"")'
+]
+log_cli = true
+log_cli_level = "DEBUG"
+log_cli_format = "%(asctime)s [%(levelname)s] %(message)s (%(filename)s:%(lineno)s)"
+log_cli_date_format = "%Y-%m-%d %H:%M:%S"
+filterwarnings = [
+    "error",
+    "default::DeprecationWarning:__main__",
+    "ignore::DeprecationWarning",
+    "ignore::PendingDeprecationWarning",
+    "ignore::ImportWarning",
+    "ignore::FutureWarning",
+    "ignore::UserWarning",
+    "ignore::ResourceWarning"
+]
+
+[tool.taskipy.tasks]
+# The standard unit+integration test suite (Fast)
+test = "pytest -m 'not e2e'"
+
+# The E2E suite (Robust, Serial)
+e2e = "pytest -m e2e -n0 --cov-fail-under=60"
+
+[tool.coverage.report]
+precision = 2
+show_missing = true
+fail_under = 90.50

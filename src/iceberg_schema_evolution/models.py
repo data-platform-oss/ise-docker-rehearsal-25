@@ -1,0 +1,66 @@
+from dataclasses import dataclass
+from enum import Enum
+
+from pyiceberg.partitioning import PartitionSpec
+from pyiceberg.schema import Schema
+from pyiceberg.table.sorting import SortOrder
+
+# Table properties owned by the catalog or by the run that created the table, never by the schema files.
+# - location: where the table lives; it is the run-specific local staging path on the desired side and the
+#   warehouse path on the target, so it can never match. It is not a settable property either.
+# - owner: Spark stamps the OS user of the session; it differs between a laptop, CI and the Docker image.
+# Both are reserved by Spark (cannot be set via TBLPROPERTIES), so excluding them loses nothing user-defined.
+CATALOG_MANAGED_TABLE_PROPERTIES: frozenset[str] = frozenset({"location", "owner"})
+
+# Namespace properties owned by Spark or the catalog:
+# - owner: as for tables, the OS user of the Spark session (Spark refuses it in DBPROPERTIES).
+# - exists: marker row the JDBC/SQL catalog stores so that a namespace without properties still exists.
+# The namespace 'location' and 'comment' are user-managed and stay in the diff.
+CATALOG_MANAGED_NAMESPACE_PROPERTIES: frozenset[str] = frozenset({"owner", "exists"})
+
+# Properties the engine writes as a default when it creates a table (Iceberg >= 1.4 pins the Parquet codec).
+# They are copied to the target on create, but diffed only when the schema files declare them: otherwise adopting
+# a table created by another tool would silently change how it is written.
+ENGINE_DEFAULT_TABLE_PROPERTIES: frozenset[str] = frozenset({"write.parquet.compression-codec"})
+
+# The table format version is a field of the Iceberg table metadata, not a property: Iceberg consumes the
+# 'format-version' table property on create and never stores it. It is diffed only when declared.
+FORMAT_VERSION_PROPERTY = "format-version"
+# Highest version PyIceberg (which performs every write to the target) can create or upgrade to.
+MAX_TARGET_FORMAT_VERSION = 2
+
+
+class IcebergSupportedObjectType(str, Enum):
+    NAMESPACE = "NAMESPACE"
+    TABLE = "TABLE"
+
+
+@dataclass(frozen=True)
+class IcebergIdentifier:
+    catalog: str | None
+    db: str
+    table: str | None
+
+    type: IcebergSupportedObjectType
+
+    @property
+    def fully_qualified_name(self):
+        match self.type:
+            case IcebergSupportedObjectType.NAMESPACE:
+                return f"{self.catalog}.{self.db}" if self.catalog else self.db
+            case IcebergSupportedObjectType.TABLE:
+                return f"{self.catalog}.{self.db}.{self.table}" if self.catalog else f"{self.db}.{self.table}"
+            case _:
+                raise ValueError(f"Unsupported object type: {self.type}")
+
+
+@dataclass
+class IcebergMetadata:
+    resource_type: IcebergSupportedObjectType
+    properties: dict[str, str]
+    # Table specific
+    schema: Schema | None
+    partition_spec: PartitionSpec | None = None
+    sort_order: SortOrder | None = None
+    # Table format version. On a desired state used for diffing, None means "not declared": don't compare.
+    format_version: int | None = None

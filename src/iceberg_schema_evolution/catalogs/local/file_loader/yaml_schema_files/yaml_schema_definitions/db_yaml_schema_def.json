@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": [
+    "kind",
+    "database_name"
+  ],
+  "properties": {
+    "kind": {
+      "const": "Database"
+    },
+    "database_name": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$"
+    },
+    "location": {
+      "type": "string"
+    },
+    "comment": {
+      "type": "string"
+    },
+    "properties": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": false
+}
