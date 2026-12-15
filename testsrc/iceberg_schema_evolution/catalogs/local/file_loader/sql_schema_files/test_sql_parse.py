@@ -334,6 +334,8 @@ ACCEPTED_TABLE_DDL = [
            id BIGINT NOT NULL COMMENT 'it\\'s the key',
            amount DECIMAL(10, 2),
            device STRUCT<os: STRING NOT NULL COMMENT 'name', version: STRING>,
+           code VARCHAR(10),
+           flag CHAR(1),
            tags ARRAY<STRING>,
            counts MAP<STRING, ARRAY<BIGINT>>,
            `order date` DATE,
@@ -346,6 +348,9 @@ ACCEPTED_TABLE_DDL = [
     """CREATE TABLE sales.events (ts TIMESTAMP, id INT, s STRING) PARTITIONED BY
        (years(ts), months(ts), days(ts), hours(ts), date_hour(ts), year(ts), month(ts), day(ts), hour(ts),
         identity(id), bucket(4, id), truncate(2, s), id)""",
+    # transform names in any case: Spark keeps them as written, and Iceberg reads them case-insensitively
+    "CREATE TABLE sales.events (ts TIMESTAMP, id INT, s STRING) "
+    "PARTITIONED BY (BUCKET(16, id), Days(ts), Truncate(4, s), HOURS(ts))",
     "CREATE TABLE sales.orders (id INT)",
     "-- a leading comment\nCREATE TABLE sales.orders (id INT) /* a trailing one */;",
     # a backslash in a comment that is not at the end of the line, and one inside a string literal
@@ -379,6 +384,18 @@ REJECTED_DDL = [
     ("CREATE TABLE sales.t (id INT DEFAULT 1)", "column constraint"),
     ("CREATE TABLE sales.t (id INT GENERATED ALWAYS AS (reflect('a', 'b')))", "column constraint"),
     ("CREATE TABLE sales.t (id BIGINT GENERATED ALWAYS AS IDENTITY) USING iceberg", "column constraint"),
+    # constraints, collations and clustering: Spark 4.x parses these into a CreateTable (Iceberg refuses them later)
+    ("CREATE TABLE sales.t (id INT, CONSTRAINT c CHECK (id > 0)) USING iceberg", "column definition"),
+    ("CREATE TABLE sales.t (id INT, CONSTRAINT pk PRIMARY KEY (id)) USING iceberg", "column definition"),
+    ("CREATE TABLE sales.t (id INT PRIMARY KEY) USING iceberg", "column constraint"),
+    ("CREATE TABLE sales.t (s STRING COLLATE UTF8_LCASE) USING iceberg", "column constraint"),
+    ("CREATE TABLE sales.t (s STRUCT<x: STRING COLLATE UTF8_LCASE>) USING iceberg", "column constraint"),
+    # collations in element positions (Spark 4.0.0 leaves these out of the type's JSON form; sqlglot 28.5
+    # cannot parse them, which rejects them too)
+    ("CREATE TABLE sales.t (s ARRAY<STRING COLLATE UNICODE_CI>) USING iceberg", "data type|parse"),
+    ("CREATE TABLE sales.t (m MAP<STRING, STRING COLLATE UNICODE_CI>) USING iceberg", "data type|parse"),
+    ("CREATE TABLE sales.t (s STRING) USING iceberg DEFAULT COLLATION UTF8_LCASE", "Unsupported CREATE syntax"),
+    ("CREATE TABLE sales.t (id INT) USING iceberg CLUSTER BY (id)", "clause"),
     # function calls outside partition transforms, or transforms over something other than a column
     ("CREATE TABLE sales.t (id INT) PARTITIONED BY (java_method('a', 'b'))", "partition field"),
     ("CREATE TABLE sales.t (id INT) PARTITIONED BY (bucket(4, reflect('a', 'b', id)))", "partition field"),
@@ -409,12 +426,10 @@ REJECTED_DDL = [
 ]
 
 # Rejected by sqlglot because they are not plain Iceberg declarations, while Spark parses them into a CreateTable or
-# CreateNamespace that runs nothing: a bucketing clause, Hive-style partition columns, a transform Spark fails to
-# convert when the table is created, a comment Spark does not continue, and variable references (the local session
-# turns substitution off, see test_local_catalog).
+# CreateNamespace that runs nothing: a bucketing clause, Hive-style partition columns, a comment Spark does not
+# continue, and variable references (the local session turns substitution off, see test_local_catalog).
 SQLGLOT_ONLY_REJECTIONS = {
     "CREATE TABLE sales.t (id INT) USING iceberg CLUSTERED BY (id) INTO 4 BUCKETS",
-    "CREATE TABLE sales.t (id INT) PARTITIONED BY (java_method('a', 'b'))",
     "CREATE TABLE sales.t (id INT) PARTITIONED BY (id INT)",
     # Spark ends a comment at \r, so a backslash before CRLF does not continue it; rejected anyway, to be safe
     "CREATE TABLE sales.t (id INT) -- note \\\r\nCOMMENT '\nAS SELECT 1 AS id --'",
