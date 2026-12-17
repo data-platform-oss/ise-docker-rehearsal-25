@@ -148,6 +148,25 @@ Release notes, generated from the commits.
 
 Bots that bump runtime dependencies (Renovate, Dependabot) must use `fix(deps)`, or the bump never ships.
 
+[`.github/dependabot.yml`](../.github/dependabot.yml) does this. Every Monday it opens one grouped PR per ecosystem,
+skipping releases younger than 7 days (security updates skip that wait):
+
+| Ecosystem | Updates | Commit |
+|---|---|---|
+| uv, runtime dependencies, direct and transitive | `uv.lock` only (`lockfile-only`: ranges in `pyproject.toml` stay as they are) | `fix(deps):` |
+| uv, dev/test groups | `uv.lock` only | `chore(deps):` |
+| uv, release tools (`.github/release-tools/uv.lock`: semantic-release, packaging, pip-audit) | that lock only | `chore(deps):` |
+| GitHub Actions (workflows, `.github/actions/*`) | SHA pin and its `# vX.Y.Z` comment | `ci:` |
+| Docker | literal `FROM` images only; the Dockerfile's ARG base images are not seen | `fix(deps):` |
+
+The release tools are a separate project with their own lock, so their dependency caps never hold back what ships.
+The dev/test split relies on Dependabot classifying uv dependency groups as development. If it doesn't, those bumps
+also come as `fix(deps):` and cut a patch release: harmless, since nothing that should ship is left out.
+
+Bumped by hand, not by Dependabot: the Spark jar pins, the pyspark/PyIceberg/sqlglot ranges (above) and the uv
+version (`UV_IMAGE` in the Dockerfile and setup-uv's `version:` in the workflows, kept equal by
+`test_workflows.py`).
+
 ### Adding or changing a version
 
 The CI matrix only tests; it never publishes. Every release ships one wheel and one image per line.
@@ -185,11 +204,12 @@ published against an unchanged lock still opens the issue.
 ### Dependency audit
 
 [`dependency-audit.yaml`](../.github/workflows/dependency-audit.yaml) runs `pip-audit` over `uv.lock` for each Spark
-line, in two scopes: runtime (`--no-dev`, what the wheel and images ship) and all groups (plus the dev and test tools).
+line, in two scopes: runtime (`--no-dev`, what the wheel and images ship) and all groups (plus the dev and test tools),
+and over `.github/release-tools/uv.lock` (the release and audit tools), which fails like the all-groups scope.
 
 | Where | When it audits | What fails it |
 |---|---|---|
-| `ci.yaml` on a PR (part of `ci-ok`) | only if the PR changes `uv.lock` | any advisory |
+| `ci.yaml` on a PR (part of `ci-ok`) | only if the PR changes a `uv.lock` (root or `.github/release-tools`) or `dependency-audit.yaml` | any advisory |
 | `ci.yaml` in a release | always | a runtime advisory; dev/test ones are only reported |
 | `upstream-canary.yaml`, weekly | always | any advisory (opens the canary issue) |
 

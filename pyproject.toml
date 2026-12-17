@@ -65,6 +65,13 @@ major_on_zero = false
 # with no tags 1.0.0, whatever the commits say.
 allow_zero_version = true
 
+# The release job's checkout keeps no credentials (persist-credentials: false): the tag push authenticates with this
+# token, passed explicitly as GH_TOKEN by release.yaml (the defaults, spelled out).
+[tool.semantic_release.remote]
+type = "github"
+token = { env = "GH_TOKEN" }
+ignore_token_for_push = false
+
 [tool.semantic_release.publish]
 upload_to_release = true
 dist_glob_patterns = ["dist/*"]
