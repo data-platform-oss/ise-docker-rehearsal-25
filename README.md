@@ -294,8 +294,8 @@ default on a pip install) checks no hash; see [docs/security.md](docs/security.m
 ### Building your own image
 
 ```bash
-docker build -t schema-evolution:local .            # from source, default Spark line: needs PyPI + Maven Central
-docker build --build-arg SPARK_LINE=3.5 --build-arg PYTHON_IMAGE=python:3.11-slim-bookworm -t schema-evolution:spark3.5 .
+docker build -t schema-evolution:local .            # from source, default Spark line: needs PyPI, Maven Central, deb.debian.org
+docker build --build-arg SPARK_LINE=3.5 --build-arg PYTHON_IMAGE=python:3.11-slim-trixie -t schema-evolution:spark3.5 .
 ```
 
 Mirrors are passed as BuildKit **secrets**, so URLs and credentials never land in a layer or in the image history.
@@ -305,11 +305,15 @@ Base images can be pointed at your registry:
 docker build \
   --secret id=pypi_index_url,src=./pypi_index_url \
   --secret id=maven_repo_url,src=./maven_repo_url \
-  --build-arg PYTHON_IMAGE=registry.example.com/python:3.11-slim-bookworm \
+  --build-arg PYTHON_IMAGE=registry.example.com/python:3.11-slim-trixie \
   --build-arg JAVA_IMAGE=registry.example.com/eclipse-temurin:17-jre \
   --build-arg UV_IMAGE=registry.example.com/astral-sh/uv:0.13.10 \
   -t schema-evolution:local .
 ```
+
+The build also runs `apt-get upgrade` to pick up Debian security fixes newer than the base image. It uses the base
+image's own apt sources, so a `PYTHON_IMAGE` from your registry whose sources name your Debian mirror needs no
+access to deb.debian.org.
 
 To use a published wheel or jars your security team has vetted instead of building them, pass them as named contexts:
 
