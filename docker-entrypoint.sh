@@ -99,7 +99,10 @@ if [[ -n "${MAX_FORMAT_VERSION:-}" ]]; then
 fi
 
 # Extra local Spark config: one KEY=VALUE per line (values may contain spaces), e.g.
-#   SPARK_CONF=$'spark.jars.repositories=https://nexus.example.com/maven\nspark.driver.memory=2g'
+#   SPARK_CONF=$'spark.driver.memory=2g\nspark.sql.shuffle.partitions=4'
+# The tool's jars are pre-baked (SCHEMA_EVOLUTION_JARS_DIR). Ivy repository settings (spark.jars.repositories,
+# spark.jars.ivySettings) apply only to extra packages added with spark.jars.packages, which Ivy fetches from the
+# network.
 if [[ -n "${SPARK_CONF:-}" ]]; then
     while IFS= read -r conf || [[ -n "$conf" ]]; do
         [[ -n "${conf// /}" ]] && CMD+=(--spark-conf "$conf")

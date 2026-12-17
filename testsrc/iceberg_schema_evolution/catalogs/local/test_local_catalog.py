@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -188,6 +189,25 @@ def test_create_spark_session_binds_driver_to_loopback():
     builder.getOrCreate.assert_called_once()
 
 
+CACHE_DIR = Path("/home/u/.cache/iceberg-schema-evolution/jars")
+
+
+@pytest.fixture(autouse=True)
+def cached_jars(monkeypatch):
+    """
+    The default jars source, without the network: the fake returns the line's jars as if they were cached (jars.py's
+    tests cover the cache itself). Session-scoped Spark fixtures are set up before this one, with the real cache.
+    """
+    calls = []
+
+    def fake(line):
+        calls.append(line)
+        return [CACHE_DIR / line.spark / jar.file_name for jar in line.jars]
+
+    monkeypatch.setattr("iceberg_schema_evolution.catalogs.local.local_catalog.cached_jars", fake)
+    return calls
+
+
 def _applied_spark_conf(env: dict[str, str]) -> dict[str, str]:
     builder = mock.MagicMock()
     builder.appName.return_value = builder
@@ -201,10 +221,84 @@ def _applied_spark_conf(env: dict[str, str]) -> dict[str, str]:
     return {c.args[0]: c.args[1] for c in builder.config.call_args_list}
 
 
-def test_create_spark_session_resolves_jars_through_ivy_by_default():
+def test_create_spark_session_loads_verified_jars_from_the_user_cache_by_default(cached_jars):
+    line = select_spark_line()
     applied = _applied_spark_conf({})
-    assert applied["spark.jars.packages"] == select_spark_line().packages
+
+    assert cached_jars == [line]
+    expected = [str((CACHE_DIR / line.spark / jar.file_name).resolve()) for jar in line.jars]
+    assert applied["spark.jars"].split(",") == expected
+    assert "spark.jars.packages" not in applied
+    assert applied["spark.jars.ivy"] == str(RUN_DIR.ivy_dir)  # nothing for Ivy to resolve: no ~/.ivy2
+
+
+def test_create_spark_session_resolves_through_ivy_only_when_asked(cached_jars):
+    packages = select_spark_line().packages
+    applied = _applied_with_overrides({"spark.jars.packages": packages})
+
+    assert cached_jars == []  # nothing downloaded or loaded besides what Ivy resolves
+    assert applied["spark.jars.packages"] == packages
     assert "spark.jars" not in applied
+    assert "spark.jars.ivy" not in applied  # Ivy keeps its own cache (~/.ivy2)
+
+
+@pytest.mark.parametrize("key", ["spark.jars.repositories", "spark.jars.ivySettings"])
+def test_ivy_repository_settings_without_the_opt_in_fail_at_once(key, cached_jars):
+    """The pre-cache mirror setup would be ignored and the run would reach Maven Central: say so instead."""
+    with pytest.raises(JarError, match=rf"{key} only applies when Spark's Ivy resolves.*MAVEN_REPO_URL.*jars packages"):
+        _applied_with_overrides({key: "https://nexus.example.com/maven"})
+    assert cached_jars == []
+
+
+def test_ivy_repository_settings_are_fine_with_the_opt_in_or_a_jars_dir(tmp_path, monkeypatch):
+    mirror = {"spark.jars.repositories": "https://nexus.example.com/maven"}
+    applied = _applied_with_overrides({**mirror, "spark.jars.packages": select_spark_line().packages})
+    assert applied["spark.jars.repositories"] == mirror["spark.jars.repositories"]
+
+    for jar in select_spark_line().jars:
+        (tmp_path / jar.file_name).write_bytes(b"jar")
+    builder = mock.MagicMock()
+    builder.appName.return_value = builder
+    builder.config.return_value = builder
+    with (
+        mock.patch.dict(os.environ, {CONFIG.spark.JARS_DIR_ENV: str(tmp_path)}, clear=True),
+        mock.patch("iceberg_schema_evolution.catalogs.local.local_catalog.SparkSession") as spark_cls,
+    ):
+        spark_cls.builder = builder
+        create_spark_session("cat", RUN_DIR, spark_config_overrides=mirror)  # nothing to resolve: harmless
+
+
+def test_ivy_packages_without_the_tools_jars_fail_at_once(cached_jars):
+    line = select_spark_line()
+    runtime, sqlite = (jar.coordinate for jar in line.jars)
+    with pytest.raises(JarError, match=re.escape(f"must include {runtime}, {sqlite}.")):
+        _applied_with_overrides({"spark.jars.packages": "org.slf4j:slf4j-api:2.0.16"})
+    with pytest.raises(JarError, match=re.escape(f"must include {sqlite}. ") + ".*jars packages"):
+        _applied_with_overrides({"spark.jars.packages": runtime})
+    assert cached_jars == []
+
+
+def test_ivy_packages_may_add_packages_and_choose_versions():
+    line = select_spark_line()
+    runtime, sqlite = line.jars
+    packages = f"org.slf4j:slf4j-api:2.0.16, {runtime.group}:{runtime.artifact}:9.9.9 ,{sqlite.coordinate}"
+    assert _applied_with_overrides({"spark.jars.packages": packages})["spark.jars.packages"] == packages
+
+
+def test_create_spark_session_fails_before_the_launch_when_the_cache_cannot_be_filled(monkeypatch):
+    def offline(line):
+        raise JarError("Failed to download: offline")
+
+    monkeypatch.setattr("iceberg_schema_evolution.catalogs.local.local_catalog.cached_jars", offline)
+    builder = mock.MagicMock()
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch("iceberg_schema_evolution.catalogs.local.local_catalog.SparkSession") as spark_cls,
+    ):
+        spark_cls.builder = builder
+        with pytest.raises(JarError, match="offline"):
+            create_spark_session("cat", RUN_DIR)
+    builder.getOrCreate.assert_not_called()
 
 
 @pytest.mark.parametrize("line", SPARK_LINES, ids=lambda line: line.spark)
@@ -213,7 +307,7 @@ def test_create_spark_session_uses_the_runtime_of_the_installed_pyspark(line, mo
         "iceberg_schema_evolution.catalogs.local.config.installed_pyspark_version", lambda: f"{line.spark}.9"
     )
     applied = _applied_spark_conf({})
-    assert applied["spark.jars.packages"].split(",")[0] == line.runtime_jar.coordinate
+    assert Path(applied["spark.jars"].split(",")[0]).name == line.runtime_jar.file_name
 
 
 def test_create_spark_session_rejects_an_unsupported_pyspark_before_starting_spark(monkeypatch):
@@ -222,7 +316,7 @@ def test_create_spark_session_rejects_an_unsupported_pyspark_before_starting_spa
         _applied_spark_conf({})
 
 
-def test_create_spark_session_uses_jars_dir_without_ivy(tmp_path):
+def test_create_spark_session_uses_jars_dir_without_ivy_or_the_cache(tmp_path, cached_jars):
     for jar in select_spark_line().jars:
         (tmp_path / jar.file_name).write_bytes(b"jar")
 
@@ -232,6 +326,7 @@ def test_create_spark_session_uses_jars_dir_without_ivy(tmp_path):
     assert applied["spark.jars.ivy"] == str(RUN_DIR.ivy_dir)
     expected = [str((tmp_path / j.file_name).resolve()) for j in select_spark_line().jars]
     assert applied["spark.jars"].split(",") == expected
+    assert cached_jars == []
 
 
 def test_create_spark_session_fails_fast_when_jars_dir_is_incomplete(tmp_path):
@@ -501,6 +596,7 @@ _CREDENTIAL_ENV = {
     "AWS_WEB_IDENTITY_TOKEN_FILE": "/var/run/token",
     "PGPASSWORD": "pg",
     "PGPASSFILE": "/home/u/.pgpass",
+    "MAVEN_REPO_URL": "https://user:token@nexus.example.com/maven",
 }
 
 
@@ -559,7 +655,7 @@ def test_a_later_session_in_the_same_jvm_uses_its_own_run_dir(tmp_path):
     Spark caches spark.local.dir per JVM: each session must use the dir of its own run, not the first one's (which
     that run has removed). A separate process, as this worker's JVM already has an active session.
     """
-    # Same lock as conftest's session helper: two cold Ivy resolutions at once corrupt each other.
+    # Same lock as conftest's session helper: Spark sessions start one at a time.
     with open(Path(tempfile.gettempdir()) / "iceberg-schema-evolution-spark-start.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         proc = subprocess.run(
