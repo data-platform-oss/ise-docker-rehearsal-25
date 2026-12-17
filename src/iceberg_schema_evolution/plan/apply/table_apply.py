@@ -17,6 +17,7 @@ def apply_diff_to_table(table: Table, diff: TableDiff, allow_drops: bool, allow_
         logger.info(f"No changes detected for table {table.name()} to apply.")
         return
 
+    _check_schema_changes_supported(table, diff)
     _check_format_version_change_allowed(table, diff, allow_format_upgrade)
 
     logger.info(f"Starting transaction for table {table.name()}...")
@@ -67,6 +68,17 @@ def apply_diff_to_table(table: Table, diff: TableDiff, allow_drops: bool, allow_
     logger.info(f"Transaction committed successfully for {table.name()}.")
 
 
+def _check_schema_changes_supported(table: Table, diff: TableDiff) -> None:
+    # Planning already fails on these (plan._check_schema_changes_supported); kept for diffs built elsewhere.
+    unsupported = diff.schema_diff.unsupported_changes
+    if unsupported:
+        details = "\n".join(f"  - {change}" for change in unsupported)
+        raise RuntimeError(
+            f"Table '{table.name()}' has schema changes Iceberg cannot make in place:\n{details}\n"
+            "Keep the target's type for these columns, or add a new column with the new type instead."
+        )
+
+
 def _check_format_version_change_allowed(table: Table, diff: TableDiff, allow_format_upgrade: bool) -> None:
     if not diff.format_version_changed:
         return
@@ -89,6 +101,8 @@ def _apply_schema_changes(diff: TableDiff, txn: Transaction) -> None:
         # A. Add Missing Columns
         for col in diff.schema_diff.columns_to_add:
             schema_txn.add_column(path=col.name, field_type=col.field_type, doc=col.doc, required=col.required)
+        for path, col in diff.schema_diff.nested_columns_to_add:
+            schema_txn.add_column(path=path, field_type=col.field_type, doc=col.doc, required=col.required)
 
         # B. Remove Extra Columns
         for col_name in diff.schema_diff.columns_to_drop:
@@ -119,9 +133,10 @@ def _apply_partition_changes(table: Table, diff: TableDiff, txn: Transaction) ->
         # 2. Add Desired Fields
         for field in diff.desired_partition_spec.fields:
             try:
-                # Map Source ID -> Column Name (Critical for portability)
-                source_col = diff.desired_schema.find_field(field.source_id)
-                column_name = source_col.name
+                # Map Source ID -> full dotted column name ('device.os', not the leaf 'os'): ids are not portable
+                column_name = diff.desired_schema.find_column_name(field.source_id)
+                if column_name is None:
+                    raise ValueError(f"no column with field id {field.source_id} in the desired schema")
 
                 spec_txn.add_field(
                     source_column_name=column_name, transform=field.transform, partition_field_name=field.name

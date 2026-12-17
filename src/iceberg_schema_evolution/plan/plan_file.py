@@ -31,7 +31,7 @@ from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
 from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 
 # Bump on any change to what the file holds or how it is rendered. Files of another version are refused.
-PLAN_FILE_FORMAT_VERSION = 1
+PLAN_FILE_FORMAT_VERSION = 2  # 2: changes.add_nested_columns (1: v0.3.0)
 # A plan file is read before anything else is done: refuse a huge one rather than parse it.
 MAX_PLAN_FILE_BYTES = 64 * 1024 * 1024
 
@@ -232,6 +232,9 @@ def _table_diff(diff: TableDiff) -> dict[str, Any]:
         alter.append(rendered)
     return {
         "add_columns": [_model(c) for c in diff.schema_diff.columns_to_add],
+        "add_nested_columns": [
+            {"path": list(path), "field": _model(c)} for path, c in diff.schema_diff.nested_columns_to_add
+        ],
         "drop_columns": list(diff.schema_diff.columns_to_drop),
         "alter_columns": alter,
         "set_properties": dict(diff.properties_to_set),

@@ -3,11 +3,22 @@ import logging
 import pytest
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
-from pyiceberg.transforms import DayTransform
-from pyiceberg.types import IntegerType, LongType, NestedField, StringType, TimestampType
+from pyiceberg.table.sorting import SortOrder
+from pyiceberg.transforms import DayTransform, IdentityTransform
+from pyiceberg.types import (
+    IntegerType,
+    ListType,
+    LongType,
+    MapType,
+    NestedField,
+    StringType,
+    StructType,
+    TimestampType,
+)
 
+from iceberg_schema_evolution.models import IcebergMetadata, IcebergSupportedObjectType
 from iceberg_schema_evolution.plan.apply.table_apply import apply_diff_to_table
-from iceberg_schema_evolution.plan.diff.table_diff import SchemaDiff, TableDiff
+from iceberg_schema_evolution.plan.diff.table_diff import SchemaDiff, TableDiff, calculate_table_diff
 
 
 def create_target_table(catalog, db, table_name, schema, properties=None):
@@ -245,3 +256,119 @@ def test_apply_format_downgrade_always_fails(target_ice_catalog, unique_db_name)
     with pytest.raises(RuntimeError, match="cannot be downgraded"):
         apply_diff_to_table(table, diff, allow_drops=False, allow_format_upgrade=True)
     assert target_ice_catalog.load_table(f"{unique_db_name}.v2_table").metadata.format_version == 2
+
+
+def _nested_schema(qty_type, *device_fields: NestedField, lon: bool = False) -> Schema:
+    geo_value = [NestedField(40, "lat", StringType())] + ([NestedField(41, "lon", StringType())] if lon else [])
+    return Schema(
+        NestedField(1, "device", StructType(*device_fields)),
+        NestedField(2, "items", ListType(20, StructType(NestedField(21, "qty", qty_type)), element_required=False)),
+        NestedField(3, "geo", MapType(30, StringType(), 31, StructType(*geo_value), value_required=False)),
+    )
+
+
+def test_apply_nested_changes_by_path(target_ice_catalog, unique_db_name):
+    """
+    Scenario: Diff two schemas whose nested ids differ, then apply: a field added to a struct and to a map value's
+              struct, a struct field dropped, a list element's struct field promoted int -> long.
+    Result: The target matches the desired schema; diffing again finds nothing.
+    """
+    # given
+    current_schema = _nested_schema(
+        IntegerType(), NestedField(10, "os", StringType()), NestedField(11, "legacy", StringType())
+    )
+    table = create_target_table(target_ice_catalog, unique_db_name, "nested", current_schema)
+    desired = create_table_meta(
+        schema=_nested_schema(
+            LongType(), NestedField(50, "os", StringType()), NestedField(51, "browser", StringType()), lon=True
+        )
+    )
+    diff = calculate_table_diff(create_table_meta(schema=table.schema()), desired)
+
+    # when
+    apply_diff_to_table(table, diff, allow_drops=True)
+
+    # then
+    new_schema = target_ice_catalog.load_table(f"{unique_db_name}.nested").schema()
+    assert new_schema.find_field("device.browser").field_type == StringType()
+    assert new_schema.find_field("geo.value.lon").field_type == StringType()
+    assert new_schema.find_field("items.element.qty").field_type == LongType()
+    with pytest.raises(ValueError):
+        new_schema.find_field("device.legacy")
+    assert calculate_table_diff(create_table_meta(schema=new_schema), desired).has_changes is False
+
+
+def test_apply_nested_drop_requires_allow_drops(target_ice_catalog, unique_db_name):
+    # given
+    schema = _nested_schema(IntegerType(), NestedField(10, "os", StringType()), NestedField(11, "legacy", StringType()))
+    table = create_target_table(target_ice_catalog, unique_db_name, "nested_drop", schema)
+    desired = create_table_meta(schema=_nested_schema(IntegerType(), NestedField(50, "os", StringType())))
+    diff = calculate_table_diff(create_table_meta(schema=table.schema()), desired)
+
+    # then
+    with pytest.raises(RuntimeError, match=r"dropping columns \['device.legacy'\]"):
+        apply_diff_to_table(table, diff, allow_drops=False)
+    assert target_ice_catalog.load_table(f"{unique_db_name}.nested_drop").schema().find_field("device.legacy")
+
+
+def test_apply_unsupported_schema_change_fails_before_any_change(target_ice_catalog, unique_db_name):
+    # given
+    schema = Schema(NestedField(1, "device", StructType(NestedField(2, "os", StringType()))))
+    table = create_target_table(target_ice_catalog, unique_db_name, "kind_change", schema)
+    desired = create_table_meta(
+        schema=Schema(NestedField(1, "device", StringType()), NestedField(2, "country", StringType()))
+    )
+    diff = calculate_table_diff(create_table_meta(schema=table.schema()), desired)
+
+    # then
+    with pytest.raises(RuntimeError, match=r"device: cannot change type struct<os: string> -> string"):
+        apply_diff_to_table(table, diff, allow_drops=True)
+    unchanged = target_ice_catalog.load_table(f"{unique_db_name}.kind_change")
+    assert [f.name for f in unchanged.schema().fields] == ["device"]
+
+
+def create_table_meta(schema: Schema, partition_spec: PartitionSpec | None = None) -> IcebergMetadata:
+    return IcebergMetadata(
+        resource_type=IcebergSupportedObjectType.TABLE,
+        schema=schema,
+        properties={},
+        partition_spec=partition_spec or PartitionSpec(),
+        sort_order=SortOrder(fields=[]),
+    )
+
+
+def test_apply_partition_on_nested_field_resolves_the_full_path(target_ice_catalog, unique_db_name):
+    """
+    Scenario: Partition an unpartitioned table by identity(device.os). The desired spec's source id is the local
+              run's, and only the dotted name 'device.os' (not the leaf 'os') finds the column in the target.
+    Result: The target is partitioned by device.os, and diffing again finds nothing.
+    """
+    # given
+    table = create_target_table(
+        target_ice_catalog,
+        unique_db_name,
+        "nested_partition",
+        Schema(
+            NestedField(1, "a", IntegerType()), NestedField(2, "device", StructType(NestedField(3, "os", StringType())))
+        ),
+    )
+    desired_schema = Schema(
+        NestedField(1, "a", IntegerType()), NestedField(2, "device", StructType(NestedField(5, "os", StringType())))
+    )
+    desired = create_table_meta(
+        desired_schema,
+        PartitionSpec(PartitionField(source_id=5, field_id=1000, transform=IdentityTransform(), name="device_os")),
+    )
+    current = create_table_meta(table.schema())
+    diff = calculate_table_diff(current, desired)
+    assert diff.partition_spec_changed is True
+
+    # when
+    apply_diff_to_table(table, diff, allow_drops=False)
+
+    # then
+    updated = target_ice_catalog.load_table(f"{unique_db_name}.nested_partition")
+    assert [(updated.schema().find_column_name(f.source_id), f.name) for f in updated.spec().fields] == [
+        ("device.os", "device_os")
+    ]
+    assert calculate_table_diff(create_table_meta(updated.schema(), updated.spec()), desired).has_changes is False
