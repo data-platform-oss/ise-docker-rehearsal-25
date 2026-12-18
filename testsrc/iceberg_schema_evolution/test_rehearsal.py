@@ -2,3 +2,4 @@
 # rehearse denial before any platform pushes
 # rehearse digest pushes and denial before registry tagging
 # exercise native platform replacement and index recovery
+# Native publication sample 1
