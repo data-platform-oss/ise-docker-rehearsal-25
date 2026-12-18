@@ -416,6 +416,10 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+      - name: Rehearsal failure after upload
+        if: github.run_attempt == '1' && matrix.image.spark == '3.5' && matrix.arch == 'amd64'
+        run: exit 1
+
   publish-image:
     name: publish-image (Spark ${{ matrix.spark }})
     needs: [release, build-image]
@@ -483,6 +487,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          FAIL_PARTIAL: ${{ github.run_attempt == '2' && matrix.spark == '4.1' }}
+          FAIL_SIGN: ${{ github.run_attempt == '2' && matrix.spark == '4.0' }}
           IMAGE: ${{ steps.preflight.outputs.image }}
           TAGS: ${{ steps.meta.outputs.tags }}
         run: python3 .github/scripts/release_image.py publish
@@ -497,3 +503,52 @@ jobs:
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
+
+  verify-rehearsal:
+    needs: [release, publish-image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      attestations: read
+      packages: read
+    steps:
+      - name: Log in for read-only verification
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify the beta aliases against the fork identity and check floating tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release.outputs.tag }}
+          IMAGE: ghcr.io/${{ vars.IMAGE_NAME }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$REPO" == "data-platform-oss/ise-docker-rehearsal-25" && "$IMAGE" == "ghcr.io/$REPO" && "$TAG" == v*-beta.* ]]
+          for suffix in -spark3.5 -spark4.0 -spark4.1 ""; do
+            ref="$IMAGE:${TAG#v}$suffix"
+            docker buildx imagetools inspect --raw "$ref" > index.json
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]' index.json
+            echo "Verified index $ref $(sha256sum index.json)"
+            for i in 1 2 3; do
+              if gh attestation verify "oci://$ref" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yaml"; then
+                echo "Verified signature for $ref"
+                break
+              fi
+              if [[ "$i" == 3 ]]; then exit 1; fi
+              sleep 10
+            done
+          done
+          for alias in 0.3.3-beta.2 0.3.3-beta.2-spark3.5 0.3.3-beta.2-spark4.0 0.3.3-beta.2-spark4.1 latest spark3.5 spark4.0 spark4.1 0.3 0.3-spark3.5 0.3-spark4.0 0.3-spark4.1; do
+            if docker buildx imagetools inspect --raw "$IMAGE:$alias" 2>err; then exit 1; fi
+            grep -F 'not found' err
+          done
+          # Rejected beta.2 left all six records available by digest.
+          docker buildx imagetools inspect --raw "$IMAGE@sha256:007b970fe1d9d6b6b427282c165f71613a4dbd75e78f16ea5e2aaeaa87bad9c1" > /dev/null
+          docker buildx imagetools inspect --raw "$IMAGE@sha256:183ff9399d830bad48999cb8c3a9f6bffac98650bc9f368bde4252fb3ccf77e0" > /dev/null
+          docker buildx imagetools inspect --raw "$IMAGE@sha256:2d5e21e2f751d41268661bde2679637d852d0b5f43a7547a38e32577d47b1cb9" > /dev/null
+          docker buildx imagetools inspect --raw "$IMAGE@sha256:5d4a4cc39b6c22bf692e00989e562b514727c50edbf794381d913cefb0f38461" > /dev/null
+          docker buildx imagetools inspect --raw "$IMAGE@sha256:6f4bcafb206d5c4ed06a7a9a18d465586f5f51e8ed9576ac9f27ecf899e0b886" > /dev/null
+          docker buildx imagetools inspect --raw "$IMAGE@sha256:8c3f51097aa834e2e7f058789a010446ceac9778d8eb9ee3b640800af550bd99" > /dev/null

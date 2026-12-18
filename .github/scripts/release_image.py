@@ -266,6 +266,9 @@ def publish():
         inputs = [f"{env['IMAGE']}@{existing}"] if existing else list(sources.values())
         summary("Writing " + ", ".join(pending))
         try:
+            if env.get("FAIL_PARTIAL") == "true":
+                create(inputs, pending[:1])
+                raise ValueError("Rehearsal failure after writing the first alias")
             result = create(inputs, pending)
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
             # Tag writes are not atomic. Report observed state even when Buildx left no metadata.
@@ -283,6 +286,9 @@ def publish():
     for ref in refs:
         actual, index = inspect(ref)
         require(actual == existing and matches(index, descriptors), f"Unexpected index for {ref} at {actual}")
+    if env.get("FAIL_SIGN") == "true":
+        summary("Rehearsal passing an invalid digest to the signer after verifying the real index")
+        existing = "invalid-digest-for-rehearsal"
     append("GITHUB_OUTPUT", f"digest={existing}")
 
 
