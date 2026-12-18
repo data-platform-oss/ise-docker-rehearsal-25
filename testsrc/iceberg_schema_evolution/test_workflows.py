@@ -217,7 +217,7 @@ def test_release_matrix_and_approval_gates():
 def test_only_platform_jobs_build_and_only_the_index_is_signed():
     jobs = yaml.safe_load((REPO / ".github/workflows/release.yaml").read_text())["jobs"]
     job = jobs["build-image"]
-    build = [s for s in job["steps"] if s.get("name") != "Rehearsal failure after upload"]
+    build = job["steps"]
     publish = jobs["publish-image"]["steps"]
     assert job["runs-on"] == (
         "${{ matrix.arch == 'arm64' && (vars.RUNNER_ARM64 || vars.RUNNER || 'ubuntu-24.04-arm') "

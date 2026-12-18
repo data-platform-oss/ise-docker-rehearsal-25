@@ -416,10 +416,6 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-      - name: Rehearsal failure after upload
-        if: github.run_attempt == '1' && matrix.image.spark == '3.5' && matrix.arch == 'amd64'
-        run: exit 1
-
   publish-image:
     name: publish-image (Spark ${{ matrix.spark }})
     needs: [release, build-image]
@@ -487,8 +483,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          FAIL_PARTIAL: ${{ github.run_attempt == '2' && matrix.spark == '4.1' }}
-          FAIL_SIGN: ${{ github.run_attempt == '2' && matrix.spark == '4.0' }}
           IMAGE: ${{ steps.preflight.outputs.image }}
           TAGS: ${{ steps.meta.outputs.tags }}
         run: python3 .github/scripts/release_image.py publish
