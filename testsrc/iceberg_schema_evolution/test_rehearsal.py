@@ -3,3 +3,4 @@
 # rehearse digest pushes and denial before registry tagging
 # exercise native platform replacement and index recovery
 # Native publication sample 1
+# Native publication sample 2
