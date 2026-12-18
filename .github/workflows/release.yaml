@@ -33,7 +33,7 @@ name: Release
 
 on:
   push:
-    branches: [main, "alpha/**", "beta/**"]
+    branches: ["beta/docker-rehearsal"]
     paths-ignore:
       - ".github/**"
   workflow_dispatch:
@@ -54,6 +54,7 @@ jobs:
       pull-requests: write # and comments them on PRs (not used on a release push)
 
   release:
+    if: github.repository == 'data-platform-oss/ise-docker-rehearsal-25' && github.ref == 'refs/heads/beta/docker-rehearsal' && vars.IMAGE_REGISTRY == 'ghcr.io' && vars.IMAGE_NAME == 'data-platform-oss/ise-docker-rehearsal-25'
     needs: test
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     permissions:
@@ -256,7 +257,7 @@ jobs:
 
   publish-pypi:
     needs: release
-    if: needs.release.outputs.released == 'true'
+    if: ${{ false }}
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     environment: pypi
     permissions:
@@ -371,8 +372,8 @@ jobs:
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
-          username: ${{ secrets.IMAGE_REGISTRY_USERNAME || github.actor }}
-          password: ${{ secrets.IMAGE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Image metadata
         id: meta
@@ -453,8 +454,8 @@ jobs:
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
-          username: ${{ secrets.IMAGE_REGISTRY_USERNAME || github.actor }}
-          password: ${{ secrets.IMAGE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Image metadata
         id: meta
